@@ -7,6 +7,7 @@ import { withWorkspaceScope } from "@/lib/server/tenant-db";
 import { cancelCliLogin, wipeWorkspaceCliHome } from "@/lib/server/cli-sessions";
 import type { AIProviderConnection, AIProviderId } from "@/lib/types";
 import { errorResponse } from "@/lib/server/http-errors";
+import { syncProviderModelsInBackground } from "@/lib/server/model-catalog";
 
 const PROVIDER_META: Record<AIProviderId, { name: string; cliCommand: string }> = {
   anthropic: { name: "Anthropic Claude", cliCommand: "claude" },
@@ -141,6 +142,7 @@ export async function POST(request: Request) {
       },
     });
 
+    syncProviderModelsInBackground(session.workspaceId, provider);
     return NextResponse.json({
       ok: true,
       pingStatus,

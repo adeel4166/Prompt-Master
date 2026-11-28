@@ -10,8 +10,10 @@ import {
   ceoDirectives,
   type MeetingActionItemJson,
   type MeetingTurnJson,
+  workspaces,
 } from "./schema";
 import { withWorkspaceScope } from "./tenant-db";
+import { getWorkspaceModels, isModelAvailable } from "./model-catalog";
 
 /**
  * Jarvis CEO engine: the company-level layer above the agents.
@@ -32,8 +34,28 @@ const newId = () => crypto.randomUUID();
 type Tenant = ReturnType<typeof withWorkspaceScope>;
 type AgentRow = Awaited<ReturnType<Tenant["agents"]["list"]>>[number];
 
-/** Default model for Jarvis itself: whichever text provider the workspace actually connected. */
+/**
+ * Model for Jarvis itself: the workspace's chosen Jarvis model when its provider is connected, otherwise the
+ * balanced model from the live catalog of the first connected text provider.
+ */
 export async function resolveJarvisModel(workspaceId: string): Promise<{ model: string; provider: string } | null> {
+  const [catalog, wsRows] = await Promise.all([
+    getWorkspaceModels(workspaceId).catch(() => null),
+    requireDb().select({ m: workspaces.jarvisModel }).from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1),
+  ]);
+  const chosen = wsRows[0]?.m;
+  if (catalog) {
+    const providerOf = { claude: "anthropic", gemini: "google", codex: "openai" } as const;
+    if (chosen) {
+      const g = catalog.groups.find((x) => x.models.some((m) => m.id === chosen));
+      if (g) return { model: chosen, provider: providerOf[g.provider] };
+    }
+    const g = catalog.groups.find((x) => x.connected && x.models.length);
+    if (g) {
+      const pick = g.models.find((m) => m.tier === "balanced") ?? g.models[0];
+      return { model: pick.id, provider: providerOf[g.provider] };
+    }
+  }
   const provs = await withWorkspaceScope(workspaceId).providers.list();
   const active = provs.find(
     (p) =>
@@ -693,8 +715,9 @@ export async function hireAgent(
   const dept = await tenant.departments.getById(input.departmentId);
   if (!dept) throw new Error(`Department ${input.departmentId} not found.`);
   const jarvis = await resolveJarvisModel(workspaceId);
-  const allowedModels = ["claude-sonnet-4-6", "claude-sonnet-4", "claude-opus-4", "claude-haiku-3.5", "gpt-4.1", "gpt-5-codex", "gemini-2.5-pro"];
-  const model = input.model && allowedModels.includes(input.model) ? input.model : jarvis?.model ?? "claude-sonnet-4-6";
+  // Only models the workspace's connected providers really expose (live catalog).
+  const model =
+    input.model && (await isModelAvailable(workspaceId, input.model).catch(() => false)) ? input.model : jarvis?.model ?? "claude-sonnet-4-6";
   const agentId = `ag-${crypto.randomBytes(4).toString("hex")}`;
   const level = input.level ?? "Senior";
   const promptConfig5Layer = {

@@ -3,11 +3,20 @@ import { requireSession } from "@/lib/server/auth";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
 import type { AIAuthMethod } from "@/lib/types";
 import { errorResponse } from "@/lib/server/http-errors";
+import { getUsageOverview, parseUsageQuery } from "@/lib/server/usage-analytics";
+
+export const dynamic = "force-dynamic";
+
 
 export async function GET(request: Request) {
   try {
     const session = await requireSession();
     const url = new URL(request.url);
+    // FinOps Control Center: ?provider=all|claude|gemini|codex&range=7d|14d|30d
+    if (url.searchParams.has("range") || url.searchParams.has("provider")) {
+      return NextResponse.json(await getUsageOverview(session.workspaceId, parseUsageQuery(url)));
+    }
+    // Legacy shape (?days=) used by the workspace store.
     const daysParam = Number(url.searchParams.get("days") ?? "30");
     const days = Number.isFinite(daysParam) && daysParam > 0 ? Math.min(90, daysParam) : 30;
     const authParam = url.searchParams.get("authMethod");

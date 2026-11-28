@@ -176,6 +176,11 @@ export interface MemoryUsageLogRow {
   cachedTokens: number;
   costUsd: number;
   runtimeMs: number;
+  projectId?: string | null;
+  taskId?: string | null;
+  status?: "ok" | "failed";
+  errorCode?: string | null;
+  routedFrom?: string | null;
   createdAt: Date;
 }
 

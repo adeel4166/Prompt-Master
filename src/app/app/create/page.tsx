@@ -1,12 +1,13 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Bot, Building2, CheckCircle2, ArrowRight, ArrowLeft } from "lucide-react";
 import { useWorkspaceStore } from "@/lib/store";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Select, Textarea } from "@/components/ui/primitives";
 import type { AgentLevel, ModelId, CredentialSource } from "@/lib/types";
+import { ModelPicker, useModelCatalog } from "@/components/ui/model-picker";
 
 const AVAILABLE_TOOLS = [
   "GitHub",
@@ -45,6 +46,15 @@ export default function CreateWizardPage() {
   const [kpisText, setKpisText] = useState("Zero TypeScript or lint errors\n>= 90% test coverage on touched modules");
   const [boundariesText, setBoundariesText] = useState("Never merge directly to main\nNever deploy to production without Red 2FA approval");
   const [model, setModel] = useState<ModelId>("claude-sonnet-4-6");
+  const { catalog, findModel } = useModelCatalog();
+  // Default to a balanced model the workspace really has once the live catalog arrives.
+  useEffect(() => {
+    if (!catalog || findModel(model)) return;
+    const g = catalog.groups.find((x) => x.connected && x.models.length);
+    const pick = g?.models.find((m) => m.tier === "balanced") ?? g?.models[0];
+    if (pick) setModel(pick.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalog]);
   const [credentialSource, setCredentialSource] = useState<CredentialSource>("auto");
   const [tokenLimit, setTokenLimit] = useState("450000");
   const [tools, setTools] = useState<string[]>(["GitHub", "Terminal"]);
@@ -396,20 +406,7 @@ export default function CreateWizardPage() {
                     <label className="text-xs font-medium" htmlFor="ag-model">
                       Primary LLM Model
                     </label>
-                    <Select
-                      id="ag-model"
-                      value={model}
-                      onChange={(e) => setModel(e.target.value as ModelId)}
-                      className="w-full"
-                    >
-                      <option value="claude-sonnet-4-6">claude-sonnet-4-6 (Anthropic)</option>
-                      <option value="claude-sonnet-4">claude-sonnet-4 (Anthropic)</option>
-                      <option value="claude-opus-4">claude-opus-4 (Anthropic)</option>
-                      <option value="claude-haiku-3.5">claude-haiku-3.5 (Anthropic)</option>
-                      <option value="gpt-5-codex">gpt-5-codex (OpenAI)</option>
-                      <option value="gpt-4.1">gpt-4.1 (OpenAI)</option>
-                      <option value="gemini-2.5-pro">gemini-2.5-pro (Google)</option>
-                    </Select>
+                    <ModelPicker id="ag-model" value={model} onChange={(id) => id && setModel(id)} />
                   </div>
                   <div className="space-y-1.5">
                     <label className="text-xs font-medium" htmlFor="ag-credential-source">

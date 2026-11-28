@@ -11,7 +11,9 @@ import {
   timestamp,
   index,
   uniqueIndex,
+  foreignKey,
 } from "drizzle-orm/mysql-core";
+import { sql } from "drizzle-orm";
 import type { AgentMemoryItem } from "@/lib/types";
 
 export interface PromptConfig5Layer {
@@ -86,6 +88,56 @@ export interface JarvisVoicePrefsJson {
   autoSpeak?: boolean;
 }
 
+/** One model a connected provider actually exposes to this workspace (live discovery or verified CLI catalog). */
+export interface DiscoveredModelJson {
+  id: string;
+  displayName: string;
+  provider: "claude" | "gemini" | "codex";
+  authMode: "cli_oauth" | "api_key";
+  contextWindow: number | null;
+  tier: "flagship" | "balanced" | "fast";
+  source: "live_api" | "cli_subscription";
+  description?: string;
+}
+
+export interface QuotaWindowJson {
+  /** 0-100 */
+  utilization: number;
+  resetsAt: string | null;
+}
+
+/** Last live plan-quota reading for a provider connection. */
+export interface QuotaSnapshotJson {
+  status: "ok" | "unavailable" | "not_supported";
+  source: string;
+  planLabel: string | null;
+  fiveHour: QuotaWindowJson | null;
+  sevenDay: QuotaWindowJson | null;
+  scoped: { label: string; utilization: number; resetsAt: string | null }[];
+  error: string | null;
+  fetchedAt: string;
+}
+
+/** Smart routing & auto-fallback rules (per workspace). */
+export interface RoutingRulesJson {
+  autoFallback: {
+    enabled: boolean;
+    /** Switch when the primary provider's 5H session usage reaches this %. */
+    thresholdPct: number;
+    fallbackModel: string | null;
+    /** Critical-priority work always stays on the agent's own model. */
+    exemptCritical: boolean;
+  };
+  complexityRouting: {
+    enabled: boolean;
+    /** Model used for simple / low-priority tasks. */
+    simpleModel: string | null;
+    /** Model used for critical / complex tasks. */
+    complexModel: string | null;
+  };
+  updatedAt: string | null;
+}
+
 export const workspaces = mysqlTable("workspaces", {
   id: varchar("id", { length: 36 }).primaryKey(),
   name: varchar("name", { length: 120 }).notNull(),
@@ -110,6 +162,9 @@ export const workspaces = mysqlTable("workspaces", {
   builtInVoiceCharsUsed: int("built_in_voice_chars_used").notNull().default(0),
   jarvisVoicePrefs: json("jarvis_voice_prefs").$type<JarvisVoicePrefsJson | null>(),
   notificationSettings: json("notification_settings").$type<Record<string, Record<string, boolean>> | null>(),
+  routingRulesJson: json("routing_rules_json").$type<RoutingRulesJson | null>(),
+  /** Model Jarvis thinks with (null = best balanced model of the first connected provider). */
+  jarvisModel: varchar("jarvis_model", { length: 64 }),
   githubOrg: varchar("github_org", { length: 120 }).notNull().default(""),
   template: mysqlEnum("template", ["Web Agency", "App Studio", "Startup"]).notNull().default("Startup"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
@@ -198,6 +253,10 @@ export const aiProviderConnections = mysqlTable(
       .notNull()
       .default("disconnected"),
     expiresAt: timestamp("expires_at"),
+    discoveredModelsJson: json("discovered_models_json").$type<DiscoveredModelJson[] | null>(),
+    modelsSyncedAt: timestamp("models_synced_at"),
+    quotaSnapshotJson: json("quota_snapshot_json").$type<QuotaSnapshotJson | null>(),
+    lastSyncedAt: timestamp("last_synced_at"),
     updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
   },
   (t) => [
@@ -336,6 +395,11 @@ export const usageLogs = mysqlTable(
     cachedTokens: int("cached_tokens").notNull().default(0),
     costUsd: double("cost_usd").notNull().default(0),
     runtimeMs: int("runtime_ms").notNull().default(0),
+    projectId: varchar("project_id", { length: 36 }),
+    taskId: varchar("task_id", { length: 36 }),
+    status: mysqlEnum("status", ["ok", "failed"]).notNull().default("ok"),
+    errorCode: varchar("error_code", { length: 48 }),
+    routedFrom: varchar("routed_from", { length: 64 }),
     createdAt: timestamp("created_at").defaultNow().notNull(),
   },
   (t) => [
@@ -1033,17 +1097,18 @@ export const jarvisMessages = mysqlTable(
   {
     id: varchar("id", { length: 36 }).primaryKey(),
     workspaceId: varchar("workspace_id", { length: 36 })
-      .notNull()
-      .references(() => workspaces.id, { onDelete: "cascade" }),
+      .notNull(),
     userId: varchar("user_id", { length: 36 }).notNull(),
     role: mysqlEnum("role", ["user", "assistant"]).notNull(),
     content: longtext("content").notNull(),
     attachmentsJson: json("attachments_json").$type<JarvisAttachmentRefJson[]>().notNull(),
     actionsJson: json("actions_json").$type<JarvisActionJson[]>().notNull(),
     telemetryJson: json("telemetry_json").$type<Record<string, unknown> | null>(),
-    createdAt: timestamp("created_at", { fsp: 3 }).defaultNow().notNull(),
+    createdAt: timestamp("created_at", { fsp: 3 }).default(sql`CURRENT_TIMESTAMP(3)`).notNull(),
   },
-  (t) => [index("jm_workspace_user_idx").on(t.workspaceId, t.userId, t.createdAt)]
+  (t) => [
+    foreignKey({ name: "jm_ws_fk", columns: [t.workspaceId], foreignColumns: [workspaces.id] }).onDelete("cascade"),
+    index("jm_workspace_user_idx").on(t.workspaceId, t.userId, t.createdAt)]
 );
 
 export const jarvisMemories = mysqlTable(
@@ -1051,14 +1116,15 @@ export const jarvisMemories = mysqlTable(
   {
     id: varchar("id", { length: 36 }).primaryKey(),
     workspaceId: varchar("workspace_id", { length: 36 })
-      .notNull()
-      .references(() => workspaces.id, { onDelete: "cascade" }),
+      .notNull(),
     userId: varchar("user_id", { length: 36 }).notNull(),
     content: varchar("content", { length: 500 }).notNull(),
     source: mysqlEnum("source", ["jarvis", "user"]).notNull().default("jarvis"),
-    createdAt: timestamp("created_at", { fsp: 3 }).defaultNow().notNull(),
+    createdAt: timestamp("created_at", { fsp: 3 }).default(sql`CURRENT_TIMESTAMP(3)`).notNull(),
   },
-  (t) => [index("jmem_workspace_user_idx").on(t.workspaceId, t.userId, t.createdAt)]
+  (t) => [
+    foreignKey({ name: "jmem_ws_fk", columns: [t.workspaceId], foreignColumns: [workspaces.id] }).onDelete("cascade"),
+    index("jmem_workspace_user_idx").on(t.workspaceId, t.userId, t.createdAt)]
 );
 
 export const jarvisAttachments = mysqlTable(
@@ -1066,8 +1132,7 @@ export const jarvisAttachments = mysqlTable(
   {
     id: varchar("id", { length: 36 }).primaryKey(),
     workspaceId: varchar("workspace_id", { length: 36 })
-      .notNull()
-      .references(() => workspaces.id, { onDelete: "cascade" }),
+      .notNull(),
     userId: varchar("user_id", { length: 36 }).notNull(),
     fileName: varchar("file_name", { length: 255 }).notNull(),
     mimeType: varchar("mime_type", { length: 120 }).notNull(),
@@ -1075,9 +1140,11 @@ export const jarvisAttachments = mysqlTable(
     sizeBytes: int("size_bytes").notNull(),
     storagePath: varchar("storage_path", { length: 512 }).notNull(),
     extractedText: longtext("extracted_text"),
-    createdAt: timestamp("created_at").defaultNow().notNull(),
+    createdAt: timestamp("created_at").default(sql`CURRENT_TIMESTAMP`).notNull(),
   },
-  (t) => [index("ja_workspace_user_idx").on(t.workspaceId, t.userId)]
+  (t) => [
+    foreignKey({ name: "ja_ws_fk", columns: [t.workspaceId], foreignColumns: [workspaces.id] }).onDelete("cascade"),
+    index("ja_workspace_user_idx").on(t.workspaceId, t.userId)]
 );
 
 export const ceoDirectives = mysqlTable(
@@ -1085,16 +1152,17 @@ export const ceoDirectives = mysqlTable(
   {
     id: varchar("id", { length: 36 }).primaryKey(),
     workspaceId: varchar("workspace_id", { length: 36 })
-      .notNull()
-      .references(() => workspaces.id, { onDelete: "cascade" }),
+      .notNull(),
     scope: mysqlEnum("scope", ["company", "department", "agent"]).notNull(),
     targetId: varchar("target_id", { length: 36 }),
     text: text("text").notNull(),
     active: boolean("active").notNull().default(true),
     createdBy: varchar("created_by", { length: 160 }).notNull(),
-    createdAt: timestamp("created_at").defaultNow().notNull(),
+    createdAt: timestamp("created_at").default(sql`CURRENT_TIMESTAMP`).notNull(),
   },
-  (t) => [index("cd_workspace_idx").on(t.workspaceId, t.active)]
+  (t) => [
+    foreignKey({ name: "cd_ws_fk", columns: [t.workspaceId], foreignColumns: [workspaces.id] }).onDelete("cascade"),
+    index("cd_workspace_idx").on(t.workspaceId, t.active)]
 );
 
 export interface MeetingTurnJson {
@@ -1118,8 +1186,7 @@ export const agentMeetings = mysqlTable(
   {
     id: varchar("id", { length: 36 }).primaryKey(),
     workspaceId: varchar("workspace_id", { length: 36 })
-      .notNull()
-      .references(() => workspaces.id, { onDelete: "cascade" }),
+      .notNull(),
     title: varchar("title", { length: 200 }).notNull(),
     agenda: text("agenda").notNull(),
     participantIds: json("participant_ids").$type<string[]>().notNull(),
@@ -1133,10 +1200,12 @@ export const agentMeetings = mysqlTable(
     createdBy: varchar("created_by", { length: 160 }).notNull(),
     createdByUserId: varchar("created_by_user_id", { length: 36 }),
     error: text("error"),
-    createdAt: timestamp("created_at").defaultNow().notNull(),
+    createdAt: timestamp("created_at").default(sql`CURRENT_TIMESTAMP`).notNull(),
     completedAt: timestamp("completed_at"),
   },
-  (t) => [index("am_workspace_idx").on(t.workspaceId, t.status)]
+  (t) => [
+    foreignKey({ name: "am_ws_fk", columns: [t.workspaceId], foreignColumns: [workspaces.id] }).onDelete("cascade"),
+    index("am_workspace_idx").on(t.workspaceId, t.status)]
 );
 
 export const agentMessages = mysqlTable(
@@ -1144,8 +1213,7 @@ export const agentMessages = mysqlTable(
   {
     id: varchar("id", { length: 36 }).primaryKey(),
     workspaceId: varchar("workspace_id", { length: 36 })
-      .notNull()
-      .references(() => workspaces.id, { onDelete: "cascade" }),
+      .notNull(),
     threadId: varchar("thread_id", { length: 36 }).notNull(),
     fromKind: mysqlEnum("from_kind", ["user", "jarvis", "agent"]).notNull(),
     fromId: varchar("from_id", { length: 36 }),
@@ -1154,9 +1222,11 @@ export const agentMessages = mysqlTable(
     toName: varchar("to_name", { length: 160 }),
     content: longtext("content").notNull(),
     meetingId: varchar("meeting_id", { length: 36 }),
-    createdAt: timestamp("created_at", { fsp: 3 }).defaultNow().notNull(),
+    createdAt: timestamp("created_at", { fsp: 3 }).default(sql`CURRENT_TIMESTAMP(3)`).notNull(),
   },
   (t) => [
+    foreignKey({ name: "amsg_ws_fk", columns: [t.workspaceId], foreignColumns: [workspaces.id] }).onDelete("cascade"),
+    
     index("amsg_workspace_idx").on(t.workspaceId, t.createdAt),
     index("amsg_thread_idx").on(t.workspaceId, t.threadId),
   ]
@@ -1168,15 +1238,16 @@ export const jarvisProtocols = mysqlTable(
   {
     id: varchar("id", { length: 36 }).primaryKey(),
     workspaceId: varchar("workspace_id", { length: 36 })
-      .notNull()
-      .references(() => workspaces.id, { onDelete: "cascade" }),
+      .notNull(),
     userId: varchar("user_id", { length: 36 }).notNull(),
     label: varchar("label", { length: 60 }).notNull(),
     command: varchar("command", { length: 1000 }).notNull(),
     icon: varchar("icon", { length: 24 }).notNull().default("zap"),
     pinned: boolean("pinned").notNull().default(false),
     sortOrder: int("sort_order").notNull().default(0),
-    createdAt: timestamp("created_at", { fsp: 3 }).defaultNow().notNull(),
+    createdAt: timestamp("created_at", { fsp: 3 }).default(sql`CURRENT_TIMESTAMP(3)`).notNull(),
   },
-  (t) => [index("jproto_workspace_user_idx").on(t.workspaceId, t.userId, t.sortOrder)]
+  (t) => [
+    foreignKey({ name: "jproto_ws_fk", columns: [t.workspaceId], foreignColumns: [workspaces.id] }).onDelete("cascade"),
+    index("jproto_workspace_user_idx").on(t.workspaceId, t.userId, t.sortOrder)]
 );

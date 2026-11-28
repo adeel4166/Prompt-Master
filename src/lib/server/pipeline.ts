@@ -373,7 +373,12 @@ export async function executeThreeAgentPipeline(
 
   const modelCalls: ModelCallResult[] = [];
   const call = async (args: Parameters<typeof executeModelCall>[0]) => {
-    const res = await executeModelCall(args);
+    const res = await executeModelCall({
+      projectId: project.id,
+      taskId: task.id,
+      priority: task.priority,
+      ...args,
+    });
     modelCalls.push(res);
     return res;
   };

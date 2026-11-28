@@ -250,7 +250,7 @@ export async function runWorkspaceCli(opts: {
    * Codex/Gemini have no headless system-prompt flag, so it is prepended to the input instead.
    */
   systemPrompt?: string;
-  /** Model id passed to the Claude CLI (`--model`). Ignored by the other CLIs. */
+  /** Model id passed to the Claude CLI (`--model`) or Codex CLI (`-m`). Ignored by Gemini. */
   model?: string;
   /** Images for the prompt. Claude gets them as stream-json image blocks, Codex via `-i <file>`. */
   images?: { mediaType: string; base64: string }[];
@@ -306,6 +306,7 @@ export async function runWorkspaceCli(opts: {
       : provider === "openai"
       ? [
           "exec",
+          ...(model ? ["-m", model] : []),
           "--skip-git-repo-check",
           "--sandbox",
           "read-only",

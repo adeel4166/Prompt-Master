@@ -1,7 +1,8 @@
 export type AgentStatus = "working" | "idle" | "stuck" | "stopped";
 export type HealthStatus = "green" | "yellow" | "red";
 export type AgentLevel = "Junior" | "Senior" | "Lead";
-export type ModelId =
+/** Model ids from the old hardcoded dropdown (still valid on existing agents). */
+export type LegacyModelId =
   | "claude-sonnet-4"
   | "claude-sonnet-4-6"
   | "claude-opus-4"
@@ -9,6 +10,8 @@ export type ModelId =
   | "gpt-5-codex"
   | "gemini-2.5-pro"
   | "claude-haiku-3.5";
+/** Any model id discovered live from a connected provider. */
+export type ModelId = LegacyModelId | (string & {});
 
 export type AIProviderId = "anthropic" | "openai" | "google" | "elevenlabs" | "deepgram" | "cartesia";
 export type VoiceProviderId = "elevenlabs" | "deepgram" | "cartesia" | "openai";

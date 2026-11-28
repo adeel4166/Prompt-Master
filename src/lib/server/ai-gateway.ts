@@ -7,6 +7,14 @@ import { CLI_DISCONTINUED, runWorkspaceCli } from "./cli-sessions";
 import { redactSecrets } from "./policy-engine";
 import { getAgentProgressiveSkillIndex } from "./skills";
 import { withWorkspaceScope } from "./tenant-db";
+import { listPriceUsd } from "@/lib/model-pricing";
+import { isConnected } from "./model-catalog";
+import { getCachedQuota } from "./usage-quota";
+import { normalizeRoutingRules } from "./usage-analytics";
+import type { RoutingRulesJson } from "./schema";
+
+/** Old dropdown values that the Codex CLI (ChatGPT login) does not accept; the CLI's own default is used instead. */
+const LEGACY_OPENAI_ALIASES = new Set(["gpt-4.1", "gpt-5-codex"]);
 
 export interface ModelCallInput {
   workspaceId: string;
@@ -27,6 +35,13 @@ export interface ModelCallInput {
   skipSkillIndex?: boolean;
   /** Images attached to the new user message (screenshots, photos). Sent as real vision input. */
   images?: ModelImageInput[];
+  /** Project / task this call belongs to (shown in the usage ledger). */
+  projectId?: string | null;
+  taskId?: string | null;
+  /** Task priority: drives complexity routing and keeps critical work off fallback models. */
+  priority?: "low" | "medium" | "high" | "critical";
+  /** Skip smart routing / auto-fallback (e.g. explicit model tests). */
+  skipRouting?: boolean;
 }
 
 export interface ModelImageInput {
@@ -50,6 +65,9 @@ export interface ModelCallResult {
   liveSdkUsed: boolean;
   /** True when token counts are estimated from characters (CLI sessions do not report usage). */
   tokensEstimated: boolean;
+  /** Original model when smart routing / auto-fallback / throttling switched models. */
+  routedFrom?: string | null;
+  routingReason?: string | null;
 }
 
 export type AIGatewayErrorCode =
@@ -58,7 +76,8 @@ export type AIGatewayErrorCode =
   | "PROVIDER_KEY_INVALID"
   | "CLI_SESSION_EXPIRED"
   | "PROVIDER_CALL_FAILED"
-  | "EMPTY_RESPONSE";
+  | "EMPTY_RESPONSE"
+  | "TOKEN_LIMIT_REACHED";
 
 /**
  * Typed error thrown whenever a model call cannot produce a real model response.
@@ -103,13 +122,15 @@ function normalizeHistory(history: ModelCallInput["history"]): { role: "user" | 
 }
 
 function resolveApiModelId(model: string): string {
+  // Legacy aliases from the old hardcoded dropdown. Their dated model IDs are no longer offered by Anthropic,
+  // so they map onto the current model of the same tier.
   switch (model) {
     case "claude-sonnet-4":
-      return "claude-sonnet-4-20250514";
+      return "claude-sonnet-4-6";
     case "claude-opus-4":
-      return "claude-opus-4-20250514";
+      return "claude-opus-4-6";
     case "claude-haiku-3.5":
-      return "claude-3-5-haiku-latest";
+      return "claude-haiku-4-5";
     case "gpt-5-codex":
       // gpt-5-codex is Responses-API only; chat completions uses gpt-5.
       return "gpt-5";
@@ -118,12 +139,133 @@ function resolveApiModelId(model: string): string {
   }
 }
 
-function estimateCostUsd(model: string, inputTokens: number, outputTokens: number, authMethod: AIAuthMethod): number {
+function estimateCostUsd(model: string, inputTokens: number, outputTokens: number, cachedTokens: number, authMethod: AIAuthMethod): number {
   // Flat CLI subscription sessions do not incur direct API token spend
   if (authMethod === "cli_oauth") return 0;
-  const inputRatePerM = model.includes("opus") ? 15 : model.includes("haiku") ? 0.8 : model.includes("gemini") ? 1.25 : 3;
-  const outputRatePerM = model.includes("opus") ? 75 : model.includes("haiku") ? 4 : model.includes("gemini") ? 5 : 15;
-  return Number(((inputTokens / 1_000_000) * inputRatePerM + (outputTokens / 1_000_000) * outputRatePerM).toFixed(5));
+  return Number(listPriceUsd(model, inputTokens, outputTokens, cachedTokens).toFixed(5));
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Smart routing, auto-fallback and hard token guardrails
+ * ---------------------------------------------------------------------------------------------- */
+
+const warnedToday = new Set<string>();
+
+async function isProviderUsable(tenant: ReturnType<typeof withWorkspaceScope>, model: string): Promise<boolean> {
+  const conn = await tenant.providers.getByProvider(resolveProvider(model));
+  return isConnected(conn);
+}
+
+interface RoutingDecision {
+  model: string;
+  routedFrom: string | null;
+  reason: string | null;
+}
+
+async function applyRoutingAndGuardrails(
+  input: ModelCallInput,
+  tenant: ReturnType<typeof withWorkspaceScope>,
+  ws: { name: string; dailyTokenLimit: number; routingRulesJson?: RoutingRulesJson | null }
+): Promise<RoutingDecision> {
+  const rules = normalizeRoutingRules(ws.routingRulesJson);
+  const critical = input.priority === "critical";
+  let model = String(input.model);
+  let reason: string | null = null;
+
+  // 1. Hard token ceilings (company / department / agent): 75% warn, 90% throttle, 100% auto-pause.
+  const startOfDay = new Date();
+  startOfDay.setUTCHours(0, 0, 0, 0);
+  const todayLogs = await tenant.usageLogs.list({ since: startOfDay });
+  const tok = (rows: typeof todayLogs) => rows.reduce((s, u) => s + u.inputTokens + u.outputTokens, 0);
+  const [agent, dept] = await Promise.all([
+    tenant.agents.getById(input.agentId).catch(() => null),
+    tenant.departments.getById(input.departmentId).catch(() => null),
+  ]);
+  const ceilings = [
+    { scope: "Company", name: ws.name, used: tok(todayLogs), limit: ws.dailyTokenLimit },
+    dept ? { scope: "Department", name: dept.name, used: tok(todayLogs.filter((u) => u.departmentId === dept.id)), limit: dept.dailyTokenLimit } : null,
+    agent ? { scope: "Agent", name: agent.name, used: tok(todayLogs.filter((u) => u.agentId === agent.id)), limit: agent.dailyTokenLimit } : null,
+  ].filter((c): c is { scope: string; name: string; used: number; limit: number } => Boolean(c && c.limit > 0));
+
+  let throttled = false;
+  const day = startOfDay.toISOString().slice(0, 10);
+  for (const c of ceilings) {
+    const pct = (c.used / c.limit) * 100;
+    if (pct >= 100) {
+      const key = `${input.workspaceId}:${c.scope}:${c.name}:${day}:100`;
+      if (!warnedToday.has(key)) {
+        warnedToday.add(key);
+        await tenant.alerts
+          .insert({
+            agentId: agent?.id ?? null,
+            severity: "critical",
+            category: "token_limit",
+            title: `${c.scope} daily token limit reached — runs paused`,
+            description: `${c.scope} "${c.name}" used ${c.used.toLocaleString()} of ${c.limit.toLocaleString()} tokens today. New model runs are paused until the limit resets at 00:00 UTC or is raised in Usage & Costs.`,
+            resolved: false,
+          })
+          .catch(() => {});
+      }
+      throw new AIGatewayError(
+        "TOKEN_LIMIT_REACHED",
+        resolveProvider(model),
+        `${c.scope} "${c.name}" reached its daily token limit (${c.used.toLocaleString()} / ${c.limit.toLocaleString()}). Runs are auto-paused until 00:00 UTC — raise the limit in Usage & Costs to continue.`
+      );
+    }
+    if (pct >= 90) throttled = true;
+    if (pct >= 75) {
+      const key = `${input.workspaceId}:${c.scope}:${c.name}:${day}:75`;
+      if (!warnedToday.has(key)) {
+        warnedToday.add(key);
+        await tenant.alerts
+          .insert({
+            agentId: agent?.id ?? null,
+            severity: "warning",
+            category: "token_limit",
+            title: `${c.scope} at ${Math.floor(pct)}% of daily token limit`,
+            description: `${c.scope} "${c.name}" used ${c.used.toLocaleString()} of ${c.limit.toLocaleString()} tokens today. At 90% non-critical work moves to the fallback model; at 100% runs pause.`,
+            resolved: false,
+          })
+          .catch(() => {});
+      }
+    }
+  }
+  if (warnedToday.size > 5000) warnedToday.clear();
+
+  if (input.skipRouting) return { model, routedFrom: null, reason: null };
+
+  // 2. Task-complexity routing.
+  if (rules.complexityRouting.enabled && input.priority) {
+    const target =
+      input.priority === "critical" || input.priority === "high" ? rules.complexityRouting.complexModel : rules.complexityRouting.simpleModel;
+    if (target && target !== model && (await isProviderUsable(tenant, target))) {
+      reason = `Complexity routing (${input.priority} priority)`;
+      model = target;
+    }
+  }
+
+  // 3. Auto-fallback when the primary provider's 5H plan window is nearly used up, or when a token ceiling is at 90%.
+  const fb = rules.autoFallback;
+  if (fb.enabled && fb.fallbackModel && fb.fallbackModel !== model && !(fb.exemptCritical && critical)) {
+    const primary = resolveProvider(model);
+    let over = false;
+    if (primary === "anthropic" || primary === "openai" || primary === "google") {
+      const q = await getCachedQuota(input.workspaceId, primary).catch(() => null);
+      const used = q?.status === "ok" ? q.fiveHour?.utilization ?? 0 : 0;
+      if (used >= fb.thresholdPct) {
+        over = true;
+        reason = `Auto-fallback: ${primary} 5H session at ${used}% (threshold ${fb.thresholdPct}%)`;
+      }
+    }
+    if (!over && throttled) {
+      over = true;
+      reason = "Throttle: daily token ceiling above 90%";
+    }
+    if (over && (await isProviderUsable(tenant, fb.fallbackModel))) model = fb.fallbackModel;
+    else if (over) reason = null;
+  }
+
+  return { model, routedFrom: model !== String(input.model) ? String(input.model) : null, reason: model !== String(input.model) ? reason : null };
 }
 
 function isPlaceholderKey(key: string): boolean {
@@ -155,6 +297,10 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
     throw new Error("Workspace Emergency Off is active. Resume company operations before running models.");
   }
 
+  const routing = await applyRoutingAndGuardrails(input, tenant, ws as typeof ws & { routingRulesJson?: RoutingRulesJson | null });
+  if (routing.routedFrom) {
+    input = { ...input, model: routing.model };
+  }
   const provider = resolveProvider(input.model);
   const conn = await tenant.providers.getByProvider(provider);
 
@@ -226,6 +372,24 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
   let tokensEstimated = false;
 
   const fail = async (code: AIGatewayErrorCode, message: string): Promise<never> => {
+    await tenant.usageLogs
+      .insert({
+        agentId: input.agentId,
+        departmentId: input.departmentId,
+        authMethod,
+        model: input.model,
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedTokens: 0,
+        costUsd: 0,
+        runtimeMs: Date.now() - startMs,
+        projectId: input.projectId ?? null,
+        taskId: input.taskId ?? null,
+        status: "failed",
+        errorCode: code,
+        routedFrom: routing.routedFrom,
+      })
+      .catch(() => {});
     await tenant.auditLogs
       .insert({
         actor: input.actor,
@@ -368,7 +532,12 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
             meta: cliMeta,
             prompt: transcript,
             systemPrompt: safeSystem,
-            model: provider === "anthropic" && apiModel.startsWith("claude-") ? apiModel : undefined,
+            model:
+              provider === "anthropic" && apiModel.startsWith("claude-")
+                ? apiModel
+                : provider === "openai" && !LEGACY_OPENAI_ALIASES.has(String(input.model))
+                ? apiModel
+                : undefined,
             images,
             timeoutMs: input.cliTimeoutMs ?? 120_000,
           })
@@ -389,7 +558,7 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
   }
 
   const runtimeMs = Date.now() - startMs;
-  const costUsd = estimateCostUsd(input.model, inputTokens, outputTokens, authMethod);
+  const costUsd = estimateCostUsd(apiModel, inputTokens, outputTokens, cachedTokens, authMethod);
 
   await tenant.usageLogs.insert({
     agentId: input.agentId,
@@ -401,6 +570,11 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
     cachedTokens,
     costUsd,
     runtimeMs,
+    projectId: input.projectId ?? null,
+    taskId: input.taskId ?? null,
+    status: "ok",
+    errorCode: null,
+    routedFrom: routing.routedFrom,
   });
 
   await tenant.auditLogs.insert({
@@ -432,6 +606,8 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
     budgetWarning80Pct,
     liveSdkUsed: true,
     tokensEstimated,
+    routedFrom: routing.routedFrom,
+    routingReason: routing.reason,
   };
 }
 

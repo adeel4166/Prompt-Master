@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { Badge, Button, Input, Progress, Select } from "@/components/ui/primitives";
 import { Dialog } from "@/components/ui/dialog";
+import { JarvisModelSetting } from "./jarvis-model-setting";
 import type { JarvisVoiceMode, JarvisVoicePrefs, VoiceProviderId } from "@/lib/types";
 import {
   DEFAULT_URDU_VOICE,
@@ -379,10 +380,11 @@ export function JarvisVoiceSettingsModal({
     <Dialog
       open={open}
       onClose={onClose}
-      title="Jarvis Voice & Speech Settings"
-      description="How Jarvis speaks and listens: language, voice, and which voice engine to use."
+      title="Jarvis Settings"
+      description="Which model Jarvis thinks with, and how it speaks and listens."
     >
       <div className="space-y-4 text-xs">
+        <JarvisModelSetting />
         {/* 1. Mode Selector */}
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           {(

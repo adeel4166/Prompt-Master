@@ -5,6 +5,8 @@ import { requireSession } from "@/lib/server/auth";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
 import { ONBOARDING_TEMPLATES } from "@/lib/blueprints";
 import { errorResponse } from "@/lib/server/http-errors";
+import { isModelAvailable } from "@/lib/server/model-catalog";
+import { resolveJarvisModel } from "@/lib/server/jarvis-ceo";
 
 const customAgentSchema = z.object({
   name: z.string().min(1).max(120),
@@ -27,6 +29,8 @@ const onboardingSchema = z.object({
   template: z.enum(["Web Agency", "App Studio", "Startup"]).default("Startup"),
   setupMode: z.enum(["template", "custom", "blank"]).default("template"),
   customDepartments: z.array(customDepartmentSchema).optional().default([]),
+  /** Model for the generated team, picked from the live catalog of connected providers. */
+  defaultModel: z.string().trim().max(64).optional(),
 });
 
 export async function POST(request: Request) {
@@ -40,6 +44,10 @@ export async function POST(request: Request) {
         { status: 400 }
       );
     }
+    const teamModel =
+      parsed.data.defaultModel && (await isModelAvailable(session.workspaceId, parsed.data.defaultModel).catch(() => false))
+        ? parsed.data.defaultModel
+        : (await resolveJarvisModel(session.workspaceId).catch(() => null))?.model ?? "claude-sonnet-4-6";
 
     const tenant = withWorkspaceScope(session.workspaceId);
     const updatedWs = await tenant.workspace.update({
@@ -85,7 +93,7 @@ export async function POST(request: Request) {
             departmentId: deptId,
             name: ag.name.trim(),
             role: ag.role.trim(),
-            model: ag.model,
+            model: ag.model === "claude-sonnet-4-6" ? teamModel : ag.model,
             credentialSource: ag.credentialSource,
             level: "Senior",
             status: "idle",
@@ -101,7 +109,7 @@ export async function POST(request: Request) {
             version: "v1.0.0",
             summary: "Initial custom onboarding 5-layer brief",
             score: null,
-            snapshotJson: { model: ag.model, promptConfig5Layer },
+            snapshotJson: { model: ag.model === "claude-sonnet-4-6" ? teamModel : ag.model, promptConfig5Layer },
             active: true,
           });
 
@@ -148,7 +156,7 @@ export async function POST(request: Request) {
             departmentId: deptId,
             name: `${d.name} Lead`,
             role: `${d.name} Specialist`,
-            model: "claude-sonnet-4-6",
+            model: teamModel,
             credentialSource: "auto",
             level: "Lead",
             status: "idle",
@@ -163,7 +171,7 @@ export async function POST(request: Request) {
             version: "v1.0.0",
             summary: "Initial template 5-layer brief",
             score: null,
-            snapshotJson: { model: "claude-sonnet-4-6", promptConfig5Layer },
+            snapshotJson: { model: teamModel, promptConfig5Layer },
             active: true,
           });
           await tenant.firewallPolicies.upsert({

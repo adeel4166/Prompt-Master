@@ -18,6 +18,9 @@ import {
   CheckCircle2,
   AlertTriangle,
   XCircle,
+  Sparkles,
+  Terminal,
+  KeyRound,
 } from "lucide-react";
 import { useWorkspaceStore } from "@/lib/store";
 import {
@@ -33,6 +36,7 @@ import {
 } from "@/components/ui/primitives";
 import { AgentAvatar, StatusBadge } from "@/components/ui/status-ui";
 import { Dialog } from "@/components/ui/dialog";
+import { ModelPicker } from "@/components/ui/model-picker";
 import { formatMetric, formatRelativeTime, formatTokens, pct } from "@/lib/utils";
 import type { ModelId, CredentialSource } from "@/lib/types";
 
@@ -701,79 +705,81 @@ export default function AgentProfilePage() {
       )}
 
       {/* Change Model Modal */}
-      <Dialog open={modelModal} onClose={() => setModelModal(false)} title={`Configure Model & Credentials for ${agent.name}`}>
-        <div className="space-y-4 text-xs">
-          <div className="space-y-1.5">
-            <label className="text-xs font-semibold">Primary LLM Model</label>
-            <Select value={selectedModel} onChange={(e) => setSelectedModel(e.target.value as ModelId)} className="w-full">
-              <option value="claude-opus-4">claude-opus-4 (Anthropic)</option>
-              <option value="claude-sonnet-4-6">claude-sonnet-4-6 (Anthropic)</option>
-              <option value="claude-sonnet-4">claude-sonnet-4 (Anthropic)</option>
-              <option value="claude-haiku-3.5">claude-haiku-3.5 (Anthropic)</option>
-              <option value="gpt-5-codex">gpt-5-codex (OpenAI)</option>
-              <option value="gpt-4.1">gpt-4.1 (OpenAI)</option>
-              <option value="gemini-2.5-pro">gemini-2.5-pro (Google)</option>
-            </Select>
-          </div>
-
-          <div className="space-y-1.5">
-            <label className="text-xs font-semibold">Credential Source</label>
-            <Select
-              value={selectedCredentialSource}
-              onChange={(e) => setSelectedCredentialSource(e.target.value as CredentialSource)}
-              className="w-full"
-            >
-              <option value="auto">Auto / Workspace Default</option>
-              <option value="cli_session">CLI Subscription Session (Flat subscription allowance)</option>
-              <option value="api_key">API Key (Direct BYOK metered credits)</option>
-            </Select>
-          </div>
-
-          {/* Live Credential Source Impact Card */}
-          <div className="rounded-xl border border-border bg-muted/40 p-3 space-y-1.5 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-foreground">Quota & Billing Impact:</span>
-              <Badge
-                variant={
-                  selectedCredentialSource === "cli_session"
-                    ? "blue"
-                    : selectedCredentialSource === "api_key"
-                    ? "purple"
-                    : "outline"
-                }
-              >
-                {selectedCredentialSource === "cli_session"
-                  ? "CLI Subscription"
-                  : selectedCredentialSource === "api_key"
-                  ? "Metered API Key"
-                  : "Auto-Routed"}
-              </Badge>
+      <Dialog
+        open={modelModal}
+        onClose={() => setModelModal(false)}
+        title={`Configure Model & Credentials for ${agent.name}`}
+        description="Pick from the models your connected providers expose right now, then choose how this agent is billed."
+        className="max-w-xl"
+      >
+        <div className="space-y-5 text-sm">
+          <section className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="agent-model-picker" className="text-[13px] font-semibold">Primary LLM Model</label>
+              <span className="text-[11px] text-muted-foreground">Live from connected providers</span>
             </div>
-            <p className="text-[11px] text-muted-foreground leading-relaxed">
-              {selectedCredentialSource === "cli_session" && (
-                <>
-                  Runs the official unmodified CLI session inside this agent&apos;s cloud sandbox. Consumes your flat subscription quota (e.g., Claude Max / Codex Pro); <strong>$0 direct token surcharge</strong>.
-                </>
-              )}
-              {selectedCredentialSource === "api_key" && (
-                <>
-                  Connects directly to the provider endpoint via your KMS encrypted API key. Consumes direct token credits billed to your provider invoice without platform markup.
-                </>
-              )}
-              {selectedCredentialSource === "auto" && (
-                <>
-                  Automatically inherits the workspace default for this provider: uses an active CLI subscription session if verified, otherwise falls back gracefully to your stored API key.
-                </>
-              )}
+            <ModelPicker
+              id="agent-model-picker"
+              value={selectedModel}
+              onChange={(id, m) => {
+                if (!id) return;
+                setSelectedModel(id);
+                if (m && selectedCredentialSource !== "auto") {
+                  setSelectedCredentialSource(m.authMode === "cli_oauth" ? "cli_session" : "api_key");
+                }
+              }}
+            />
+          </section>
+
+          <section className="space-y-2">
+            <p className="text-[13px] font-semibold">Credential Source</p>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3" role="radiogroup" aria-label="Credential source">
+              {([
+                { id: "auto", title: "Auto-Routed", hint: "Workspace default", Icon: Sparkles },
+                { id: "cli_session", title: "CLI Subscription", hint: "Flat plan · $0 tokens", Icon: Terminal },
+                { id: "api_key", title: "Workspace API Key", hint: "Metered BYOK", Icon: KeyRound },
+              ] as const).map(({ id, title, hint, Icon }) => {
+                const active = selectedCredentialSource === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    onClick={() => setSelectedCredentialSource(id)}
+                    className={`flex items-start gap-2.5 rounded-xl border p-3 text-left transition-colors ${
+                      active ? "border-primary bg-primary/[0.06] ring-1 ring-primary/30" : "border-border hover:border-primary/40 hover:bg-accent/50"
+                    }`}
+                  >
+                    <Icon className={`mt-0.5 h-4 w-4 shrink-0 ${active ? "text-primary" : "text-muted-foreground"}`} />
+                    <span className="min-w-0">
+                      <span className="block text-[13px] font-medium leading-tight">{title}</span>
+                      <span className="mt-0.5 block text-[11px] leading-tight text-muted-foreground">{hint}</span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <div className="rounded-xl border border-border bg-muted/40 p-3.5">
+            <p className="text-[12px] font-semibold">Quota &amp; billing impact</p>
+            <p className="mt-1 text-[12px] leading-relaxed text-muted-foreground">
+              {selectedCredentialSource === "cli_session" &&
+                "Runs the official CLI with your workspace's own subscription login. Uses your plan's 5-hour and weekly allowance; no per-token charge."}
+              {selectedCredentialSource === "api_key" &&
+                "Calls the provider API with your encrypted workspace key. Every token is billed to your provider account and counts toward the monthly spend cap."}
+              {selectedCredentialSource === "auto" &&
+                "Uses whatever this provider is connected with: the CLI subscription when that is linked, otherwise the workspace API key. Smart routing rules in Usage & Costs still apply."}
             </p>
           </div>
 
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex flex-col-reverse gap-2 border-t border-border pt-4 sm:flex-row sm:justify-end">
             <Button variant="outline" onClick={() => setModelModal(false)}>
               Cancel
             </Button>
             <Button
-              disabled={savingModel}
+              disabled={savingModel || !selectedModel}
               onClick={async () => {
                 setSavingModel(true);
                 if (selectedModel !== agent.model) await updateAgentModel(agent.id, selectedModel);

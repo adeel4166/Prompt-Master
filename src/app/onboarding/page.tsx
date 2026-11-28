@@ -24,6 +24,7 @@ import { PRODUCT_NAME, PRODUCT_SHORT_NAME } from "@/lib/config";
 import { ONBOARDING_TEMPLATES } from "@/lib/blueprints";
 import { Badge, Button, Card, CardContent, Input, Progress } from "@/components/ui/primitives";
 import { CliLoginPanel } from "@/components/providers/cli-login-panel";
+import { ModelPicker } from "@/components/ui/model-picker";
 
 type TemplateKey = "Web Agency" | "App Studio" | "Startup";
 type LLMProviderId = "anthropic" | "openai" | "google";
@@ -75,6 +76,7 @@ export default function OnboardingWizardPage() {
     }[]
   >([]);
   const [launching, setLaunching] = useState(false);
+  const [teamModel, setTeamModel] = useState<string | null>(null);
   const [activeProviderTab, setActiveProviderTab] = useState<LLMProviderId>("anthropic");
   const [showKeys, setShowKeys] = useState<Record<LLMProviderId, boolean>>({
     anthropic: false,
@@ -291,6 +293,7 @@ export default function OnboardingWizardPage() {
           template,
           setupMode,
           customDepartments: setupMode === "custom" ? customDepts.filter((d) => d.name.trim()) : [],
+          defaultModel: teamModel ?? undefined,
         }),
       });
       if (!res.ok) {
@@ -766,6 +769,20 @@ export default function OnboardingWizardPage() {
                     >
                       <Plus className="h-3.5 w-3.5" /> Add Department
                     </Button>
+                  </div>
+                )}
+
+                {setupMode !== "blank" && (
+                  <div className="space-y-1.5 rounded-xl border border-border p-3">
+                    <label className="text-xs font-semibold" htmlFor="onb-team-model">Default model for your AI team</label>
+                    <ModelPicker
+                      id="onb-team-model"
+                      value={teamModel}
+                      onChange={(id) => setTeamModel(id)}
+                      allowClear
+                      clearLabel="Automatic (best balanced model you have)"
+                    />
+                    <p className="text-[11px] text-muted-foreground">Only models your connected providers offer are listed. You can change any agent&apos;s model later.</p>
                   </div>
                 )}
 

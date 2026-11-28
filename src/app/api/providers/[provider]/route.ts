@@ -6,6 +6,7 @@ import { cancelCliLogin, verifyWorkspaceCli, wipeWorkspaceCliHome, type CliProvi
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
 import type { AIProviderId } from "@/lib/types";
 import { errorResponse } from "@/lib/server/http-errors";
+import { syncProviderModelsInBackground } from "@/lib/server/model-catalog";
 
 const providerParamSchema = z.enum(["anthropic", "openai", "google"]);
 
@@ -86,6 +87,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ provi
         metadata: { verified: true },
       });
 
+      syncProviderModelsInBackground(session.workspaceId, provider);
       return NextResponse.json({ ok: true, connection: updated });
     }
 

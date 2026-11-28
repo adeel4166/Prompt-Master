@@ -28,6 +28,7 @@ import {
 } from "@/lib/server/cli-sessions";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
 import { errorResponse } from "@/lib/server/http-errors";
+import { syncProviderModelsInBackground } from "@/lib/server/model-catalog";
 import { rateLimit, tooManyRequests } from "@/lib/server/rate-limit";
 
 export const maxDuration = 300;
@@ -119,6 +120,7 @@ export async function POST(request: Request) {
         cliSessionStatus: "connected",
         expiresAt: meta.expires_at ? new Date(meta.expires_at) : null,
       });
+      syncProviderModelsInBackground(workspaceId, provider);
       await tenant.auditLogs.insert({
         actor: session.name,
         action: "CLI_OAUTH_SESSION_LINKED",
@@ -312,6 +314,7 @@ export async function POST(request: Request) {
       expiresAt: existing.expiresAt,
     });
     if (!check.ok) return fail(check.error, 400, { linked: false, authenticated: false });
+    syncProviderModelsInBackground(workspaceId, provider);
     return NextResponse.json({
       ok: true,
       provider,
