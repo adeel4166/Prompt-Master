@@ -876,12 +876,15 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
     sendJarvisMessage: async (text) => {
       const trimmed = text.trim();
       if (!trimmed || get().jarvisPending) return;
+      const history = get()
+        .jarvisMessages.slice(-20)
+        .map((m) => ({ role: m.sender === "user" ? ("user" as const) : ("assistant" as const), content: m.text }));
       const userMsg: JarvisMessage = { id: makeId("jm"), sender: "user", text: trimmed, timestamp: new Date().toISOString() };
       set((s) => ({ jarvisMessages: [...s.jarvisMessages, userMsg], jarvisPending: true }));
 
       const res = await apiRequest<{ reply: string; actionLink?: { label: string; href: string } }>("/api/jarvis/chat", {
         method: "POST",
-        body: { message: trimmed },
+        body: { message: trimmed, history },
       });
       set({ jarvisPending: false });
       if (res.ok && res.data?.reply) {

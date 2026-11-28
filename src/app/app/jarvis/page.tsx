@@ -104,6 +104,8 @@ export default function JarvisPage() {
   const pushToast = useWorkspaceStore((s) => s.pushToast);
 
   const [messages, setMessages] = useState<RichJarvisMessage[]>([]);
+  const messagesRef = useRef<RichJarvisMessage[]>([]);
+  messagesRef.current = messages;
 
   const [input, setInput] = useState("");
   const [suggestedFollowups, setSuggestedFollowups] = useState<string[]>([
@@ -323,6 +325,9 @@ export default function JarvisPage() {
         text: clean,
         timestamp: new Date().toISOString(),
       };
+      const history = messagesRef.current
+        .slice(-20)
+        .map((m) => ({ role: m.sender === "user" ? ("user" as const) : ("assistant" as const), content: m.text }));
       setMessages((prev) => [...prev, userMsg]);
       setCoreState("thinking");
 
@@ -330,7 +335,7 @@ export default function JarvisPage() {
         const res = await fetch("/api/jarvis/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: clean }),
+          body: JSON.stringify({ message: clean, history }),
         });
         const data = await res.json();
         if (!res.ok) {

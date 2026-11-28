@@ -233,8 +233,18 @@ export async function runWorkspaceCli(opts: {
   meta: CliSessionSecretPayload;
   prompt: string;
   timeoutMs: number;
+  /**
+   * Real system prompt. For Claude it replaces Claude Code's built-in coding-assistant prompt
+   * (and tools are turned off) so the model answers as the caller's persona, not as a CLI agent.
+   * Codex/Gemini have no headless system-prompt flag, so it is prepended to the input instead.
+   */
+  systemPrompt?: string;
+  /** Model id passed to the Claude CLI (`--model`). Ignored by the other CLIs. */
+  model?: string;
 }): Promise<CliRunResult> {
-  const { workspaceId, provider, meta, prompt, timeoutMs } = opts;
+  const { workspaceId, provider, meta, timeoutMs, systemPrompt, model } = opts;
+  const prompt =
+    systemPrompt && provider !== "anthropic" ? `${systemPrompt}\n\n${opts.prompt}` : opts.prompt;
   if (meta.kind !== "workspace") {
     return {
       ok: false,
@@ -256,7 +266,17 @@ export async function runWorkspaceCli(opts: {
   const binary = CLI_BINARY[provider];
   const args =
     provider === "anthropic"
-      ? ["-p"]
+      ? [
+          "-p",
+          "--tools",
+          "",
+          "--strict-mcp-config",
+          "--setting-sources",
+          "",
+          "--no-session-persistence",
+          ...(systemPrompt ? ["--system-prompt", systemPrompt] : []),
+          ...(model ? ["--model", model] : []),
+        ]
       : provider === "openai"
       ? ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral", "--color", "never", "-o", lastMessageFile, "-"]
       : ["-p", "Respond as instructed in the input above."];

@@ -16,6 +16,8 @@ export interface ModelCallInput {
   model: ModelId | string;
   systemPrompt: string;
   userMessage: string;
+  /** Earlier turns of the conversation (oldest first), sent as real multi-turn context. */
+  history?: { role: "user" | "assistant"; content: string }[];
   preferredAuth?: "auto" | "api_key" | "cli_session";
   /** Max output tokens for API-key calls (default 1024). */
   maxTokens?: number;
@@ -76,6 +78,22 @@ export function resolveProvider(model: string): AIProviderId {
 }
 
 /** Maps the app's model aliases onto concrete provider API model IDs. Unknown IDs pass through unchanged. */
+/** Keeps alternating, non-empty turns that start with the user (required by the provider APIs). */
+function normalizeHistory(history: ModelCallInput["history"]): { role: "user" | "assistant"; content: string }[] {
+  const out: { role: "user" | "assistant"; content: string }[] = [];
+  for (const t of (history ?? []).slice(-20)) {
+    const content = (t?.content ?? "").trim();
+    if (!content || (t.role !== "user" && t.role !== "assistant")) continue;
+    if (out.length === 0 && t.role !== "user") continue;
+    const last = out[out.length - 1];
+    if (last && last.role === t.role) last.content += `\n\n${content}`;
+    else out.push({ role: t.role, content });
+  }
+  // The new message is a user turn, so history must end on an assistant turn.
+  while (out.length && out[out.length - 1].role === "user") out.pop();
+  return out;
+}
+
 function resolveApiModelId(model: string): string {
   switch (model) {
     case "claude-sonnet-4":
@@ -188,6 +206,7 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
     : await getAgentProgressiveSkillIndex(input.workspaceId, input.agentId).catch(() => "");
   const safeSystem = redactSecrets(`${input.systemPrompt}${skillIndex}`);
   const safeUser = redactSecrets(input.userMessage);
+  const safeHistory = normalizeHistory(input.history).map((t) => ({ role: t.role, content: redactSecrets(t.content) }));
   const maxTokens = Math.max(64, input.maxTokens ?? 1024);
   const apiModel = resolveApiModelId(input.model);
 
@@ -224,7 +243,7 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
           model: apiModel,
           max_tokens: maxTokens,
           system: safeSystem,
-          messages: [{ role: "user", content: safeUser }],
+          messages: [...safeHistory, { role: "user", content: safeUser }],
         });
         responseText = msg.content
           .filter((b) => b.type === "text")
@@ -240,6 +259,7 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
           max_completion_tokens: maxTokens,
           messages: [
             { role: "system", content: safeSystem },
+            ...safeHistory,
             { role: "user", content: safeUser },
           ],
         });
@@ -251,7 +271,10 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
         const ai = new GoogleGenAI({ apiKey: decryptedKey });
         const res = await ai.models.generateContent({
           model: apiModel,
-          contents: safeUser,
+          contents: [
+            ...safeHistory.map((t) => ({ role: t.role === "assistant" ? "model" : "user", parts: [{ text: t.content }] })),
+            { role: "user", parts: [{ text: safeUser }] },
+          ],
           config: { systemInstruction: safeSystem, maxOutputTokens: maxTokens },
         });
         responseText = res.text ?? "";
@@ -287,14 +310,22 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
       );
     }
 
-    const combinedPrompt = `${safeSystem}\n\nUser request:\n${safeUser}`;
+    // Claude gets the system prompt as a real --system-prompt; the other CLIs get it prepended.
+    const transcript = safeHistory.length
+      ? `Conversation so far (oldest first):\n${safeHistory
+          .map((t) => `${t.role === "user" ? "User" : "Assistant"}: ${t.content}`)
+          .join("\n\n")}\n\nThe user's new message (reply to this, using the conversation above as context):\n${safeUser}`
+      : safeUser;
+    const combinedPrompt = `${safeSystem}\n\n${transcript}`;
     const cli =
       provider === "anthropic" || provider === "openai" || provider === "google"
         ? await runWorkspaceCli({
             workspaceId: input.workspaceId,
             provider,
             meta: cliMeta,
-            prompt: combinedPrompt,
+            prompt: transcript,
+            systemPrompt: safeSystem,
+            model: provider === "anthropic" && apiModel.startsWith("claude-") ? apiModel : undefined,
             timeoutMs: input.cliTimeoutMs ?? 120_000,
           })
         : ({ ok: false, error: `${provider} has no CLI runtime.` } as const);

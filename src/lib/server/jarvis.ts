@@ -27,6 +27,31 @@ export interface JarvisReplyResult {
   };
 }
 
+export interface JarvisHistoryTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
+function buildJarvisSystemPrompt(workspaceName: string, actor: string, liveContext: string): string {
+  return [
+    `You are J.A.R.V.I.S., the AI chief-of-staff inside Prompt Master for the workspace "${workspaceName}". You are talking with ${actor}, who runs this workspace.`,
+    "",
+    "How to reply:",
+    "- Answer exactly what the user just said, in the context of the conversation so far. Greetings and small talk get a short, natural reply - do NOT attach a status report unless they ask for one.",
+    "- Bring up workspace numbers only when the question is about the workspace (status, briefing, agents, approvals, budget, usage, projects). Then use ONLY the live data below and never invent figures, agents, projects or events.",
+    "- Reply in the user's language and script (English, Urdu, or Roman Urdu/Hinglish - match them).",
+    "- Be concise: usually 1-4 sentences; use a short '- ' list only when it genuinely helps. Plain text only: no Markdown bold (**), headings or tables.",
+    "- You are a chat assistant. You have no file, code, shell or internet access and no long-term memory beyond this conversation - never claim to have saved, edited, run or looked something up.",
+    "- Actions you CAN trigger are typed commands the app executes itself: \"pause <agent name>\", \"resume <agent name>\", \"pause all stuck agents\", \"create task <title>\" (needs a project), \"emergency pause\", \"resume company\". If the user wants one of these, tell them the exact command. For anything else (hiring agents, creating departments or projects, approvals, settings), point them to the right page in the app instead of pretending to do it.",
+    "- If something is unclear, ask one short clarifying question.",
+    "",
+    "Live workspace data (read from the database just now):",
+    liveContext,
+  ].join("\n");
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
 /**
  * Shared Jarvis CEO Agent handler used by both POST /api/jarvis/chat (web)
  * and the 24/7 Discord Bot (#jarvis-ceo thread listener).
@@ -36,7 +61,8 @@ export interface JarvisReplyResult {
 export async function askJarvisForWorkspace(
   workspaceId: string,
   actor: string,
-  message: string
+  message: string,
+  history: JarvisHistoryTurn[] = []
 ): Promise<JarvisReplyResult> {
   const tenant = withWorkspaceScope(workspaceId);
   const [ws, depts, ags, apprs, logs, runs, qs, projs, provs] = await Promise.all([
@@ -69,6 +95,10 @@ export async function askJarvisForWorkspace(
     .reduce((s, l) => s + l.costUsd, 0);
 
   const q = message.toLowerCase().trim();
+  // Whole-word / whole-phrase matching: plain substring checks made "ready" match "red",
+  // "three" match "hr" and any sentence containing "start"/"stop" pause or resume an agent.
+  const has = (...terms: string[]) =>
+    terms.some((t) => new RegExp(`(^|[^a-z0-9])${escapeRe(t)}([^a-z0-9]|$)`, "i").test(q));
   const executedActions: JarvisExecutedAction[] = [];
   let actionOverrideReply: string | null = null;
   let actionLink: { label: string; href: string } | undefined = {
@@ -87,7 +117,7 @@ export async function askJarvisForWorkspace(
     return q.includes(a.name.toLowerCase()) || (firstName.length >= 3 && new RegExp(`\\b${firstName}\\b`, "i").test(q));
   });
 
-  if (matchedAgent && (q.includes("pause") || q.includes("stop") || q.includes("halt"))) {
+  if (matchedAgent && (has("pause", "stop", "halt"))) {
     await tenant.agents.update(matchedAgent.id, { status: "stopped" });
     await tenant.auditLogs.insert({
       actor: `Jarvis CEO (for ${actor})`,
@@ -108,7 +138,7 @@ export async function askJarvisForWorkspace(
       "Give me a full executive briefing",
       "Who else needs attention?",
     ];
-  } else if (matchedAgent && (q.includes("resume") || q.includes("start") || q.includes("unstick") || q.includes("wake"))) {
+  } else if (matchedAgent && (has("resume", "start", "unstick", "wake"))) {
     await tenant.agents.update(matchedAgent.id, { status: "working" });
     await tenant.auditLogs.insert({
       actor: `Jarvis CEO (for ${actor})`,
@@ -129,7 +159,7 @@ export async function askJarvisForWorkspace(
       "Summarize pending approvals",
       "How is our token budget?",
     ];
-  } else if (q.includes("pause all stuck") || q.includes("stop stuck")) {
+  } else if (has("pause all stuck", "stop stuck")) {
     if (stuckAgents.length > 0) {
       for (const sa of stuckAgents) {
         await tenant.agents.update(sa.id, { status: "stopped" });
@@ -158,7 +188,7 @@ export async function askJarvisForWorkspace(
       actionOverrideReply = "All clear. Zero stuck agents detected across your departments right now.";
     }
   } else if (
-    (q.includes("create task") || q.includes("assign task") || q.includes("new task")) &&
+    (has("create task", "assign task", "new task")) &&
     projs.length > 0
   ) {
     const cleanedTitle = message
@@ -202,7 +232,7 @@ export async function askJarvisForWorkspace(
       "Check pending approvals",
       "How is our token budget?",
     ];
-  } else if (q.includes("emergency pause") || q.includes("kill switch") || q.includes("freeze company")) {
+  } else if (has("emergency pause", "kill switch", "freeze company")) {
     await tenant.workspace.update({ companyPaused: true });
     await tenant.auditLogs.insert({
       actor: `Jarvis CEO (for ${actor})`,
@@ -219,7 +249,7 @@ export async function askJarvisForWorkspace(
     actionOverrideReply = `Emergency Off engaged. All autonomous agents across ${ws?.name ?? "your workspace"} are now frozen and the event is sealed in the audit log. Say "resume company" whenever you are ready to restore operations.`;
     actionLink = { label: "Open Security & Audit", href: "/app/audit" };
     suggestedFollowups = ["Resume company operations", "Summarize pending approvals"];
-  } else if (q.includes("resume company") || q.includes("lift emergency") || q.includes("unfreeze")) {
+  } else if (has("resume company", "lift emergency", "unfreeze")) {
     await tenant.workspace.update({ companyPaused: false });
     await tenant.auditLogs.insert({
       actor: `Jarvis CEO (for ${actor})`,
@@ -250,7 +280,7 @@ export async function askJarvisForWorkspace(
   ].join("\n");
 
 
-  if (q.includes("briefing") || q.includes("status") || q.includes("report") || q.includes("hello") || q.includes("hey jarvis")) {
+  if (has("briefing", "status", "report", "hello", "hey jarvis")) {
     executedActions.push({
       tool: "telemetry.snapshot",
       label: "Live MySQL Telemetry Synced",
@@ -263,7 +293,7 @@ export async function askJarvisForWorkspace(
       "Summarize pending approvals",
       "How is our token budget?",
     ];
-  } else if (q.includes("stuck") || q.includes("behind") || q.includes("qa") || q.includes("diagnose")) {
+  } else if (has("stuck", "behind", "qa", "diagnose", "diagnostics")) {
     executedActions.push({
       tool: "diagnostics.fleet_health",
       label: "Scanned Agent Health",
@@ -276,7 +306,7 @@ export async function askJarvisForWorkspace(
       "How is our token budget?",
       "Give me a full executive briefing",
     ];
-  } else if (q.includes("cost") || q.includes("budget") || q.includes("token") || q.includes("usage") || q.includes("burn")) {
+  } else if (has("cost", "costs", "budget", "token", "tokens", "usage", "burn", "spend")) {
     executedActions.push({
       tool: "billing.usage_audit",
       label: "Audited Token Burn",
@@ -285,7 +315,7 @@ export async function askJarvisForWorkspace(
     });
     actionLink = { label: "View Usage & Costs", href: "/app/usage" };
     suggestedFollowups = ["Who needs training?", "Pause all stuck agents", "Summarize pending approvals"];
-  } else if (q.includes("approval") || q.includes("red") || q.includes("pending")) {
+  } else if (has("approval", "approvals", "red 2fa", "pending")) {
     executedActions.push({
       tool: "approvals.list_pending",
       label: `Loaded ${pendingApprovals.length} Pending Approvals`,
@@ -294,9 +324,9 @@ export async function askJarvisForWorkspace(
     });
     actionLink = { label: "Review Approvals", href: "/app/approvals" };
     suggestedFollowups = ["Any open human questions?", "Give me a full executive briefing", "How is our token budget?"];
-  } else if (q.includes("question")) {
+  } else if (has("question", "questions")) {
     actionLink = { label: "Open Human Questions", href: "/app/questions" };
-  } else if (q.includes("train") || q.includes("hr") || q.includes("score")) {
+  } else if (has("train", "training", "hr", "score", "scores")) {
     const lowScorers = ags.filter((a) => a.score !== null).sort((a, b) => (a.score ?? 0) - (b.score ?? 0)).slice(0, 3);
     executedActions.push({
       tool: "hr.evaluate_fleet",
@@ -355,7 +385,9 @@ export async function askJarvisForWorkspace(
           departmentId: depts[0]?.id ?? "dept-exec",
           actor,
           model: chosenModel,
-          systemPrompt: `You are J.A.R.V.I.S., the executive AI CEO agent for ${ws?.name ?? "the software house"}. Speak with crisp, calm, executive precision (concise and actionable). Ground every number strictly in these live database metrics and never invent figures that are not listed:\n${liveContext}`,
+          systemPrompt: buildJarvisSystemPrompt(ws?.name ?? "the software house", actor, liveContext),
+          history,
+          skipSkillIndex: true,
           userMessage: message,
           preferredAuth: "auto",
           maxTokens: 800,
