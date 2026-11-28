@@ -64,6 +64,75 @@ export interface AskJarvisOptions {
   /** Used when there is no userId (e.g. Discord): conversation supplied by the caller. */
   history?: JarvisHistoryTurn[];
   attachmentIds?: string[];
+  /** Live progress for streaming clients: reply text as it is written, and tool activity. */
+  onEvent?: (ev: JarvisStreamEvent) => void;
+}
+
+export type JarvisStreamEvent = { type: "delta"; text: string } | { type: "status"; text: string };
+
+const HIDDEN_TAGS = ["tool_calls", "memory"] as const;
+
+/**
+ * Turns the model's raw streamed text into what the user may see and hear: <tool_calls> and
+ * <memory> blocks are removed, and a partial "<memo…" is held back until it is clear whether it
+ * starts a hidden block.
+ */
+class VisibleTextStream {
+  private buf = "";
+  private inside: string | null = null;
+  emittedAny = false;
+  constructor(private readonly emit: (text: string) => void) {}
+
+  push(text: string) {
+    this.buf += text;
+    this.drain(false);
+  }
+
+  end() {
+    this.drain(true);
+  }
+
+  private out(text: string) {
+    if (!text) return;
+    this.emittedAny = true;
+    this.emit(text);
+  }
+
+  private drain(final: boolean) {
+    while (this.buf) {
+      if (this.inside) {
+        const close = `</${this.inside}>`;
+        const i = this.buf.toLowerCase().indexOf(close);
+        if (i < 0) {
+          this.buf = final ? "" : this.buf.slice(-(close.length - 1));
+          return;
+        }
+        this.buf = this.buf.slice(i + close.length);
+        this.inside = null;
+        continue;
+      }
+      const lt = this.buf.indexOf("<");
+      if (lt < 0) {
+        this.out(this.buf);
+        this.buf = "";
+        return;
+      }
+      if (lt > 0) {
+        this.out(this.buf.slice(0, lt));
+        this.buf = this.buf.slice(lt);
+      }
+      const lower = this.buf.toLowerCase();
+      const tag = HIDDEN_TAGS.find((t) => lower.startsWith(`<${t}>`));
+      if (tag) {
+        this.inside = tag;
+        this.buf = this.buf.slice(tag.length + 2);
+        continue;
+      }
+      if (!final && HIDDEN_TAGS.some((t) => `<${t}>`.startsWith(lower))) return;
+      this.out("<");
+      this.buf = this.buf.slice(1);
+    }
+  }
 }
 
 // ─────────────────────────── Persistent conversation ───────────────────────────
@@ -783,6 +852,8 @@ export async function askJarvisForWorkspace(
 
   try {
     for (let step = 0; step < MAX_STEPS; step++) {
+      const onEvent = opts.onEvent;
+      const visible = onEvent ? new VisibleTextStream((text) => onEvent({ type: "delta", text })) : null;
       const res = await executeModelCall({
         workspaceId,
         agentId: agentIdForUsage,
@@ -797,7 +868,9 @@ export async function askJarvisForWorkspace(
         preferredAuth: "auto",
         maxTokens: 1500,
         cliTimeoutMs: 180_000,
+        onDelta: visible ? (t) => visible.push(t) : undefined,
       });
+      visible?.end();
       telemetry = {
         provider: res.provider,
         model: res.model,
@@ -815,6 +888,11 @@ export async function askJarvisForWorkspace(
         break;
       }
 
+      // Text written before a tool block was already shown and spoken; keep the final answer apart from it.
+      if (opts.onEvent && visible?.emittedAny) opts.onEvent({ type: "delta", text: "\n\n" });
+      if (opts.onEvent && parsed.calls.length) {
+        opts.onEvent({ type: "status", text: `Working: ${Array.from(new Set(parsed.calls.map((c) => c.tool.replace(/_/g, " ")))).join(", ")}…` });
+      }
       const results: string[] = [];
       if (parsed.malformed) results.push("Your <tool_calls> block was not valid JSON. Re-send it as a JSON array, or answer without tools.");
       for (const call of parsed.calls) {

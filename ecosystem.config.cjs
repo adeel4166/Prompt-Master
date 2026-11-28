@@ -57,7 +57,7 @@ module.exports = {
       env: {
         STT_PORT: "3019",
         STT_MODEL: "small",
-        STT_IDLE_SECONDS: "600",
+        STT_IDLE_SECONDS: "1800",
       },
     },
   ],

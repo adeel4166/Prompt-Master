@@ -11,7 +11,10 @@ service costs almost no memory while nobody is talking to Jarvis.
 
 Env:
   STT_PORT (3019), STT_MODEL (small), STT_MODEL_DIR (/opt/pm-whisper/models),
-  STT_IDLE_SECONDS (600), STT_THREADS (2)
+  STT_IDLE_SECONDS (1800), STT_THREADS (2)
+
+POST /warm loads the model in the background (the Jarvis page calls it when it opens), so the
+first voice command does not wait for the model to load.
 """
 import gc
 import json
@@ -25,7 +28,7 @@ from urllib.parse import parse_qs, urlparse
 PORT = int(os.environ.get("STT_PORT", "3019"))
 MODEL_NAME = os.environ.get("STT_MODEL", "small")
 MODEL_DIR = os.environ.get("STT_MODEL_DIR", "/opt/pm-whisper/models")
-IDLE_SECONDS = int(os.environ.get("STT_IDLE_SECONDS", "600"))
+IDLE_SECONDS = int(os.environ.get("STT_IDLE_SECONDS", "1800"))
 THREADS = int(os.environ.get("STT_THREADS", "2"))
 MAX_BYTES = 15 * 1024 * 1024
 
@@ -89,6 +92,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         url = urlparse(self.path)
+        if url.path == "/warm":
+            def load():
+                with _lock:
+                    get_model()
+
+            threading.Thread(target=load, daemon=True).start()
+            return self._json(202, {"ok": True, "loaded": _model is not None})
         if url.path != "/transcribe":
             return self._json(404, {"error": "not found"})
         length = int(self.headers.get("Content-Length") or 0)

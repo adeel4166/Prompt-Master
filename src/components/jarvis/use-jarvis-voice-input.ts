@@ -12,7 +12,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
  *    when Siri & Dictation are off, Brave/Chromium forks report "network", some languages report
  *    "language-not-supported". The switch happens automatically and is remembered on the device.
  *
- * The recorder stops by itself after ~1.5 s of silence, like the browser engine does.
+ * The recorder stops by itself after ~1.2 s of silence, like the browser engine does.
  */
 
 export type VoiceInputState = "idle" | "listening" | "transcribing";
@@ -213,7 +213,7 @@ export function useJarvisVoiceInput({ lang, onFinal, onNotice, onStream }: Voice
           }
           const r = recorderRef.current;
           if (!r || r.state === "inactive") return;
-          if (heard && now - lastLoud > 1500) r.stop();
+          if (heard && now - lastLoud > 1200) r.stop();
           else if (!heard && now - started > 9000) {
             discardRef.current = true;
             r.stop();

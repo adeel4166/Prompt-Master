@@ -7,6 +7,7 @@ import {
   Activity,
   ArrowDown,
   ArrowRight,
+  AudioLines,
   BarChart3,
   Bot,
   Brain,
@@ -46,6 +47,7 @@ import { LISTEN_LANGUAGES } from "@/lib/voice-catalog";
 import { useWorkspaceStore } from "@/lib/store";
 import {
   JarvisVoiceSettingsModal,
+  createJarvisSpeechStream,
   playJarvisSpeech,
   stopJarvisSpeech,
   unlockJarvisAudio,
@@ -87,6 +89,8 @@ interface RichJarvisMessage {
   executedActions?: JarvisExecutedAction[];
   telemetry?: { provider: string; model: string; runtimeMs: number; inputTokens: number; outputTokens: number; costUsd: number };
   failed?: boolean;
+  /** Reply still being written (streamed). */
+  streaming?: boolean;
 }
 
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
@@ -119,6 +123,8 @@ export default function JarvisPage() {
   const [speaking, setSpeaking] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const [handsFree, setHandsFree] = useState(false);
+  const [voiceMode, setVoiceMode] = useState(false);
+  const [liveStatus, setLiveStatus] = useState<string | null>(null);
   const [speechLang, setSpeechLang] = useState("en-US");
   const [voiceState, setVoiceState] = useState<VoiceEntitlementState | null>(null);
   const [protocols, setProtocols] = useState<JarvisProtocol[]>([]);
@@ -140,6 +146,8 @@ export default function JarvisPage() {
   const busyRef = useRef(false);
   const handsFreeRef = useRef(handsFree);
   handsFreeRef.current = handsFree;
+  const voiceModeRef = useRef(voiceMode);
+  voiceModeRef.current = voiceMode;
   const voiceRef = useRef(voiceState);
   voiceRef.current = voiceState;
   const blockedNoticeRef = useRef(false);
@@ -207,24 +215,48 @@ export default function JarvisPage() {
   // ── Speech output ──
   const voiceOn = Boolean(voiceState && voiceState.prefs.mode !== "off");
 
-  const speakText = useCallback(
-    async (text: string, opts: { relisten?: boolean; force?: boolean } = {}) => {
+  /**
+   * Voice prefs for speaking a reply, or null when replies are text only. In voice mode Jarvis
+   * always speaks, even if voice replies are switched off for the chat.
+   */
+  const speechPrefs = useCallback(
+    (force = false): VoiceEntitlementState["prefs"] | null => {
       const v = voiceRef.current;
-      if (!v || v.prefs.mode === "off" || (!opts.force && v.prefs.autoSpeak === false)) return;
-      setSpeaking(true);
-      const result = await playJarvisSpeech(text, v.prefs);
-      setSpeaking(false);
+      if (!v) return null;
+      if (voiceModeRef.current) {
+        return v.prefs.mode === "off" ? { ...v.prefs, mode: v.entitled ? "platform" : "browser" } : v.prefs;
+      }
+      if (v.prefs.mode === "off" || (!force && v.prefs.autoSpeak === false)) return null;
+      return v.prefs;
+    },
+    []
+  );
+
+  const afterSpeech = useCallback(
+    (result: { played: boolean; note?: string; blocked?: boolean }, relisten: boolean) => {
       if (result.blocked && !blockedNoticeRef.current) {
         blockedNoticeRef.current = true;
         pushToast({ title: "Sound was blocked", description: "Tap Speak on Jarvis's reply to hear it. After that, replies play automatically.", variant: "warning" });
       } else if (!result.played && result.note && result.note !== "stopped") {
         pushToast({ title: "Jarvis voice", description: result.note, variant: "warning" });
       }
-      if (opts.relisten && handsFreeRef.current && result.note !== "stopped") {
-        setTimeout(() => startListeningRef.current?.(), 450);
+      if (relisten && (handsFreeRef.current || voiceModeRef.current) && result.note !== "stopped" && !result.blocked) {
+        setTimeout(() => startListeningRef.current?.(), 350);
       }
     },
     [pushToast]
+  );
+
+  const speakText = useCallback(
+    async (text: string, opts: { relisten?: boolean; force?: boolean } = {}) => {
+      const prefs = speechPrefs(opts.force);
+      if (!prefs) return;
+      setSpeaking(true);
+      const result = await playJarvisSpeech(text, prefs);
+      setSpeaking(false);
+      afterSpeech(result, Boolean(opts.relisten));
+    },
+    [afterSpeech, speechPrefs]
   );
 
   // Gentle animated level while Jarvis speaks (real metering of <audio> breaks playback on iOS).
@@ -319,65 +351,170 @@ export default function JarvisPage() {
       };
       setMessages((prev) => [...prev, userMsg]);
       setThinking(true);
+      setLiveStatus(null);
+
+      // Jarvis speaks while it writes: sentences are voiced as soon as they are complete.
+      const prefs = speechPrefs();
+      let speechRunning = false;
+      const speech = prefs ? createJarvisSpeechStream(prefs, { onPlaybackStart: () => setSpeaking(true) }) : null;
+
+      const liveId = `j-live-${Date.now()}`;
+      let liveText = "";
+      let liveShown = false;
+      let flushTimer: number | null = null;
+      const flushLive = () => {
+        flushTimer = null;
+        const text = liveText;
+        if (!liveShown) {
+          liveShown = true;
+          setMessages((prev) => [...prev, { id: liveId, sender: "jarvis", text, timestamp: new Date().toISOString(), streaming: true }]);
+        } else {
+          setMessages((prev) => prev.map((m) => (m.id === liveId ? { ...m, text } : m)));
+        }
+        setThinking(false);
+        requestAnimationFrame(() => {
+          const el = scrollRef.current;
+          if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+        });
+      };
 
       const controller = new AbortController();
       const timer = window.setTimeout(() => controller.abort(), CHAT_TIMEOUT_MS);
       try {
-        const res = await fetch("/api/jarvis/chat", {
+        const res = await fetch("/api/jarvis/chat/stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ message: clean, attachmentIds: ready.map((r) => r.id) }),
           signal: controller.signal,
         });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.error || `Jarvis request failed (${res.status})`);
+        if (!res.ok || !res.body) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.error || `Jarvis request failed (${res.status})`);
+        }
 
-        const actions: JarvisExecutedAction[] = data.executedActions ?? [];
+        type DonePayload = {
+          reply: string;
+          spokenReply?: string;
+          messageId?: string;
+          actionLink?: { label: string; href: string };
+          executedActions?: JarvisExecutedAction[];
+          telemetry?: RichJarvisMessage["telemetry"];
+          remembered?: string[];
+        };
+        let data: DonePayload | null = null;
+        let streamError: string | null = null;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let pendingLine = "";
+        const handleLine = (line: string) => {
+          let ev: { type?: string; text?: string; error?: string } & Partial<DonePayload>;
+          try {
+            ev = JSON.parse(line);
+          } catch {
+            return;
+          }
+          if (ev.type === "delta" && typeof ev.text === "string") {
+            liveText = liveShown || liveText ? liveText + ev.text : ev.text.trimStart();
+            if (!liveText) return;
+            if (speech) {
+              speech.push(ev.text);
+              if (!speechRunning) {
+                speechRunning = true;
+                setSpeaking(true);
+              }
+            }
+            if (flushTimer === null) flushTimer = window.setTimeout(flushLive, 60);
+          } else if (ev.type === "status" && ev.text) {
+            setLiveStatus(ev.text);
+            setThinking(true);
+          } else if (ev.type === "done") {
+            data = ev as DonePayload;
+          } else if (ev.type === "error") {
+            streamError = ev.error || "Jarvis failed to answer.";
+          }
+        };
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          pendingLine += decoder.decode(value, { stream: true });
+          let nl: number;
+          while ((nl = pendingLine.indexOf("\n")) >= 0) {
+            const line = pendingLine.slice(0, nl).trim();
+            pendingLine = pendingLine.slice(nl + 1);
+            if (line) handleLine(line);
+          }
+        }
+        if (pendingLine.trim()) handleLine(pendingLine.trim());
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        const final = data as DonePayload | null;
+        if (!final) {
+          throw new Error(
+            streamError ||
+              "The connection dropped before Jarvis finished. Your message was saved, so refresh the page to see the reply."
+          );
+        }
+
+        const actions: JarvisExecutedAction[] = final.executedActions ?? [];
         if (actions.length > 0) void refreshWorkspaceLive();
-
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: data.messageId || `j-${Date.now()}`,
-            sender: "jarvis",
-            text: data.reply,
-            spokenReply: data.spokenReply,
-            timestamp: new Date().toISOString(),
-            actionLink: data.actionLink,
-            executedActions: actions,
-            telemetry: data.telemetry,
-          },
-        ]);
-        if (Array.isArray(data.remembered) && data.remembered.length > 0) {
+        const finalMsg: RichJarvisMessage = {
+          id: final.messageId || `j-${Date.now()}`,
+          sender: "jarvis",
+          text: final.reply,
+          spokenReply: final.spokenReply,
+          timestamp: new Date().toISOString(),
+          actionLink: final.actionLink,
+          executedActions: actions,
+          telemetry: final.telemetry,
+        };
+        setMessages((prev) => (liveShown ? prev.map((m) => (m.id === liveId ? finalMsg : m)) : [...prev, finalMsg]));
+        if (Array.isArray(final.remembered) && final.remembered.length > 0) {
           void fetch("/api/jarvis/memory")
             .then((r) => (r.ok ? r.json() : null))
             .then((d) => d?.memories && setMemories(d.memories))
             .catch(() => {});
-          pushToast({ title: "Jarvis will remember this", description: data.remembered.join(" · ").slice(0, 160), variant: "success" });
+          pushToast({ title: "Jarvis will remember this", description: final.remembered.join(" · ").slice(0, 160), variant: "success" });
         }
         setThinking(false);
+        setLiveStatus(null);
         busyRef.current = false;
-        await speakText(data.spokenReply || data.reply, { relisten: true });
+        if (speech) {
+          // Runtimes that can't stream (e.g. Codex) send the whole reply at the end.
+          if (!speech.hasText) speech.push(final.spokenReply || final.reply);
+          setSpeaking(true);
+          const result = await speech.finish();
+          setSpeaking(false);
+          afterSpeech(result, true);
+        }
       } catch (err) {
+        if (flushTimer !== null) window.clearTimeout(flushTimer);
         const aborted = (err as Error).name === "AbortError";
         const message = aborted
           ? "Jarvis took too long to answer. Long meetings may still finish in the background; check Meetings, or ask again."
           : navigator.onLine === false
           ? "You're offline. Reconnect and try again."
           : (err as Error).message;
+        // Keep what was already written, marked as not finished.
         setMessages((prev) => [
-          ...prev,
+          ...prev.map((m) => (m.id === liveId ? { ...m, streaming: false } : m)),
           { id: `e-${Date.now()}`, sender: "jarvis", text: message, timestamp: new Date().toISOString(), failed: true },
         ]);
         // Put the text back so it can be resent with one tap.
-        if (clean) setInput((cur) => cur || clean);
+        if (clean && !liveShown) setInput((cur) => cur || clean);
+        if (speech) {
+          // Let any sentence already started finish, then stop.
+          void speech.finish().then(() => setSpeaking(false));
+        }
       } finally {
         window.clearTimeout(timer);
         setThinking(false);
+        setLiveStatus(null);
         busyRef.current = false;
       }
     },
-    [pushToast, refreshWorkspaceLive, speakText]
+    [afterSpeech, pushToast, refreshWorkspaceLive, speechPrefs]
   );
 
   // ── Voice input ──
@@ -445,6 +582,57 @@ export default function JarvisPage() {
       setSpeaking(false);
     } else if (coreState === "idle") startListening();
   };
+
+  // ── Voice mode: a full-screen spoken conversation (tap once, then just talk) ──
+  const warmVoiceEngine = useCallback(() => {
+    void fetch("/api/jarvis/transcribe", { cache: "no-store" }).catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (voice.engine === "server") warmVoiceEngine();
+  }, [voice.engine, warmVoiceEngine]);
+
+  const openVoiceMode = () => {
+    unlockJarvisAudio();
+    voiceModeRef.current = true;
+    setVoiceMode(true);
+    setMenuOpen(false);
+    setProtocolMenuOpen(false);
+    warmVoiceEngine();
+    // Start listening inside the same tap: some browsers only open the mic from a tap.
+    if (!busyRef.current && voice.state === "idle") {
+      stopJarvisSpeech();
+      setSpeaking(false);
+      voice.start();
+    }
+  };
+
+  const closeVoiceMode = useCallback(() => {
+    voiceModeRef.current = false;
+    setVoiceMode(false);
+    voice.cancel();
+    stopJarvisSpeech();
+    setSpeaking(false);
+  }, [voice]);
+
+  /** The big button in voice mode: talk, finish talking, or interrupt Jarvis and talk. */
+  const voiceModeTap = () => {
+    unlockJarvisAudio();
+    if (voice.state === "listening") voice.stop();
+    else if (speaking) {
+      stopJarvisSpeech();
+      setSpeaking(false);
+      if (!busyRef.current) startListening();
+    } else if (coreState === "idle") startListening();
+  };
+
+  useEffect(() => {
+    if (!voiceMode) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeVoiceMode();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [voiceMode, closeVoiceMode]);
 
   // ── Deep links: ?ask=<command> runs a protocol; old ?tab= links go to the new pages ──
   useEffect(() => {
@@ -573,7 +761,7 @@ export default function JarvisPage() {
       : voice.state === "transcribing"
       ? "Converting voice to text…"
       : thinking
-      ? "Thinking…"
+      ? liveStatus ?? "Thinking…"
       : speaking
       ? "Speaking…"
       : "Online";
@@ -643,21 +831,16 @@ export default function JarvisPage() {
             >
               {voiceOn ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
             </IconToggle>
-            <IconToggle
-              active={handsFree}
-              onClick={() => {
-                unlockJarvisAudio();
-                setHandsFree((v) => !v);
-                pushToast({
-                  title: handsFree ? "Hands-free off" : "Hands-free on",
-                  description: handsFree ? "" : "After Jarvis speaks, the mic opens again automatically.",
-                  variant: "success",
-                });
-              }}
-              label={handsFree ? "Hands-free is on: the mic reopens after Jarvis speaks" : "Hands-free conversation"}
+            <button
+              type="button"
+              onClick={openVoiceMode}
+              disabled={!voice.supported}
+              aria-label="Voice mode: talk with Jarvis"
+              title="Voice mode: talk with Jarvis"
+              className="hidden h-9 items-center gap-1.5 rounded-lg border border-cyan-400/50 bg-cyan-500/15 px-2.5 text-xs font-semibold text-cyan-800 dark:text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50 sm:flex"
             >
-              <Radio className="h-4 w-4" />
-            </IconToggle>
+              <AudioLines className="h-4 w-4" /> Voice mode
+            </button>
             <IconToggle active={false} onClick={() => setOverviewOpen(true)} label="Company overview" className="lg:hidden">
               <Activity className="h-4 w-4" />
             </IconToggle>
@@ -683,6 +866,21 @@ export default function JarvisPage() {
                   </label>
                   <MenuItem icon={Settings} onClick={() => { setMenuOpen(false); setVoiceModalOpen(true); }}>
                     Voice &amp; language <span className="ml-auto text-[10px] text-muted-foreground">{voiceLabel}</span>
+                  </MenuItem>
+                  <MenuItem
+                    icon={Radio}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      unlockJarvisAudio();
+                      setHandsFree((v) => !v);
+                      pushToast({
+                        title: handsFree ? "Hands-free off" : "Hands-free on",
+                        description: handsFree ? "" : "In the chat, the mic opens again after Jarvis speaks.",
+                        variant: "success",
+                      });
+                    }}
+                  >
+                    Hands-free in chat <span className="ml-auto text-[10px] text-muted-foreground">{handsFree ? "On" : "Off"}</span>
                   </MenuItem>
                   <MenuItem icon={Brain} onClick={() => { setMenuOpen(false); setMemoryOpen(true); }}>
                     Memory <span className="ml-auto text-[10px] text-muted-foreground">{memories.length} notes</span>
@@ -797,7 +995,7 @@ export default function JarvisPage() {
             <div className="flex justify-start">
               <div className="inline-flex items-center gap-2.5 rounded-2xl border border-amber-400/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200">
                 <Loader2 className="h-4 w-4 animate-spin" />
-                Jarvis is working on it… (meetings and agent chats can take a minute)
+                {liveStatus ?? "Jarvis is thinking…"}
               </div>
             </div>
           )}
@@ -990,6 +1188,18 @@ export default function JarvisPage() {
               className="min-h-11 max-h-40 min-w-0 flex-1 resize-none rounded-xl border border-cyan-500/25 bg-white dark:bg-[#0c162d] px-3.5 py-2.5 text-base leading-6 text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400/40 sm:text-sm"
             />
 
+            {!input.trim() && (
+              <button
+                type="button"
+                onClick={openVoiceMode}
+                disabled={!voice.supported}
+                aria-label="Voice mode: talk with Jarvis"
+                title="Voice mode: talk with Jarvis"
+                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-500 to-sky-600 text-white shadow-[0_0_16px_rgba(34,211,238,0.35)] hover:from-cyan-400 hover:to-sky-500 disabled:opacity-50"
+              >
+                <AudioLines className="h-5 w-5" />
+              </button>
+            )}
             {input.trim() || pending.some((p) => p.status === "ready") ? (
               <button
                 type="submit"
@@ -1099,6 +1309,26 @@ export default function JarvisPage() {
         </div>
       </Dialog>
 
+      {voiceMode && (
+        <VoiceModeScreen
+          state={coreState}
+          speaking={speaking}
+          busy={thinking || voice.state === "transcribing"}
+          audioLevel={audioLevel}
+          interim={voice.interim}
+          listening={voice.state === "listening"}
+          transcribing={voice.state === "transcribing"}
+          status={liveStatus}
+          lastUser={[...messages].reverse().find((m) => m.sender === "user")?.text ?? null}
+          lastJarvis={lastMessage?.sender === "jarvis" ? lastMessage : null}
+          listenLabel={listenLabel}
+          voiceLabel={voiceOn ? voiceLabel : voiceState?.entitled ? "Neural voice" : "Device voice"}
+          micSupported={voice.supported}
+          onTap={voiceModeTap}
+          onClose={closeVoiceMode}
+        />
+      )}
+
       <JarvisVoiceSettingsModal
         open={voiceModalOpen}
         onClose={() => setVoiceModalOpen(false)}
@@ -1113,6 +1343,154 @@ export default function JarvisPage() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+
+function VoiceModeScreen({
+  state,
+  speaking,
+  busy,
+  audioLevel,
+  interim,
+  listening,
+  transcribing,
+  status,
+  lastUser,
+  lastJarvis,
+  listenLabel,
+  voiceLabel,
+  micSupported,
+  onTap,
+  onClose,
+}: {
+  state: JarvisCoreState;
+  speaking: boolean;
+  busy: boolean;
+  audioLevel: number;
+  interim: string;
+  listening: boolean;
+  transcribing: boolean;
+  status: string | null;
+  lastUser: string | null;
+  lastJarvis: RichJarvisMessage | null;
+  listenLabel: string;
+  voiceLabel: string;
+  micSupported: boolean;
+  onTap: () => void;
+  onClose: () => void;
+}) {
+  const captionRef = useRef<HTMLDivElement | null>(null);
+  const jarvisText = lastJarvis?.text ?? "";
+  useEffect(() => {
+    const el = captionRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [jarvisText, interim]);
+
+  const tapDisabled = !micSupported || (!speaking && busy);
+  const hint = listening
+    ? "Speak now. Jarvis answers when you pause."
+    : transcribing
+    ? "Converting your voice to text…"
+    : busy
+    ? status ?? "Jarvis is thinking…"
+    : speaking
+    ? "Tap to interrupt and talk"
+    : "Tap to talk";
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Voice conversation with Jarvis"
+      className="fixed inset-0 z-[55] flex flex-col bg-gradient-to-b from-white via-cyan-50 to-white pb-[max(1.25rem,env(safe-area-inset-bottom))] pt-[max(0.75rem,env(safe-area-inset-top))] text-slate-800 dark:from-[#040914] dark:via-[#071530] dark:to-[#040914] dark:text-slate-100"
+    >
+      <div className="flex items-center justify-between gap-3 px-4">
+        <div className="min-w-0">
+          <p className="flex items-center gap-1.5 text-sm font-bold text-cyan-950 dark:text-cyan-50">
+            <AudioLines className="h-4 w-4 text-cyan-600 dark:text-cyan-400" /> Jarvis voice mode
+          </p>
+          <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+            You speak {listenLabel} · {voiceLabel}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close voice mode"
+          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-slate-300/70 bg-white/70 text-slate-600 hover:bg-slate-100 dark:border-white/15 dark:bg-white/5 dark:text-slate-300 dark:hover:bg-white/10"
+        >
+          <X className="h-5 w-5" />
+        </button>
+      </div>
+
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-5">
+        <JarvisOrb state={state} audioLevel={audioLevel} onClick={onTap} micSupported={micSupported} compact />
+        <div ref={captionRef} className="max-h-[28dvh] w-full max-w-xl overflow-y-auto overscroll-contain text-center" aria-live="polite">
+          {listening || transcribing ? (
+            <p className="text-lg font-medium leading-relaxed text-emerald-800 dark:text-emerald-200" dir="auto">
+              {interim || (listening ? "Listening…" : "Converting your voice to text…")}
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {lastUser && (busy || lastJarvis?.streaming) && (
+                <p className="text-sm text-slate-500 dark:text-slate-400" dir="auto">
+                  “{lastUser.length > 160 ? `${lastUser.slice(0, 160)}…` : lastUser}”
+                </p>
+              )}
+              {jarvisText ? (
+                <p
+                  className={`whitespace-pre-wrap text-base leading-relaxed sm:text-lg ${lastJarvis?.failed ? "text-rose-700 dark:text-rose-300" : "text-slate-800 dark:text-slate-100"}`}
+                  dir="auto"
+                >
+                  {jarvisText}
+                  {lastJarvis?.streaming && <span className="ml-0.5 inline-block h-4 w-1.5 translate-y-0.5 animate-pulse rounded-sm bg-cyan-500/70" aria-hidden />}
+                </p>
+              ) : !busy ? (
+                <p className="text-sm text-slate-500 dark:text-slate-400">Tap the button and speak. Jarvis answers out loud and keeps listening.</p>
+              ) : null}
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="flex items-center justify-center gap-8 px-6 pt-3">
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="End voice mode"
+          className="flex h-14 w-14 items-center justify-center rounded-full bg-rose-500 text-white shadow-lg hover:bg-rose-400"
+        >
+          <X className="h-6 w-6" />
+        </button>
+        <button
+          type="button"
+          onClick={onTap}
+          disabled={tapDisabled}
+          aria-label={listening ? "Done talking" : speaking ? "Interrupt Jarvis and talk" : "Talk"}
+          className={`flex h-20 w-20 items-center justify-center rounded-full text-white shadow-xl transition-all disabled:opacity-60 ${
+            listening
+              ? "bg-emerald-500 shadow-[0_0_30px_rgba(16,185,129,0.55)]"
+              : speaking
+              ? "bg-sky-500 shadow-[0_0_30px_rgba(56,189,248,0.55)]"
+              : busy
+              ? "bg-amber-500"
+              : "bg-gradient-to-br from-cyan-500 to-sky-600 shadow-[0_0_30px_rgba(34,211,238,0.45)]"
+          }`}
+        >
+          {listening || speaking ? (
+            <Square className="h-7 w-7 fill-current" />
+          ) : busy ? (
+            <Loader2 className="h-8 w-8 animate-spin" />
+          ) : (
+            <Mic className="h-8 w-8" />
+          )}
+        </button>
+        <span className="h-14 w-14" aria-hidden />
+      </div>
+      <p className="mt-3 px-6 text-center text-xs text-slate-500 dark:text-slate-400" aria-live="polite">
+        {hint}
+      </p>
+    </div>
+  );
+}
 
 function IconToggle({
   active,
@@ -1245,6 +1623,7 @@ function MessageBubble({
 
         <p className="whitespace-pre-wrap break-words text-[14px] leading-relaxed" dir="auto">
           {msg.text}
+          {msg.streaming && <span className="ml-0.5 inline-block h-4 w-1.5 translate-y-0.5 animate-pulse rounded-sm bg-cyan-500/70" aria-hidden />}
         </p>
 
         {href && msg.actionLink && (
@@ -1253,6 +1632,7 @@ function MessageBubble({
           </Link>
         )}
 
+        {!msg.streaming && (
         <div className={`flex items-center gap-1 text-[10px] ${mine ? "justify-end text-white/75" : "text-slate-500 dark:text-slate-400"}`}>
           <span>{formatRelativeTime(msg.timestamp)}</span>
           {msg.telemetry && <span className="hidden sm:inline">· {msg.telemetry.model}</span>}
@@ -1270,6 +1650,7 @@ function MessageBubble({
             </button>
           )}
         </div>
+        )}
       </div>
     </div>
   );

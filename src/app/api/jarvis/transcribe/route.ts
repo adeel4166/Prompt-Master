@@ -17,6 +17,20 @@ function extFor(type: string): string {
 }
 
 /**
+ * GET /api/jarvis/transcribe - warms up the local voice engine (loads the Whisper model in the
+ * background) so the first voice command after a quiet period doesn't wait for the model to load.
+ */
+export async function GET() {
+  try {
+    await requireSession();
+    const res = await fetch(`${LOCAL_STT_URL}/warm`, { method: "POST", signal: AbortSignal.timeout(3000) }).catch(() => null);
+    return NextResponse.json({ ok: Boolean(res?.ok) });
+  } catch (err) {
+    return errorResponse(err);
+  }
+}
+
+/**
  * POST /api/jarvis/transcribe  (multipart: audio, lang)
  * Server-side speech-to-text, used whenever the browser's own speech recognition is missing or
  * blocked (Chrome/Edge/Firefox on iPhone report "service-not-allowed", Firefox has none, Siri off…).

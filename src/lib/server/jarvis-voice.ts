@@ -3,7 +3,10 @@ import fs from "fs";
 import fsp from "fs/promises";
 import os from "os";
 import path from "path";
+import { eq, sql } from "drizzle-orm";
 import { decryptSecret } from "./crypto";
+import { getMysqlDb } from "./db";
+import { workspaces } from "./schema";
 import { getPlatformPlansRows } from "./super-admin";
 import { withWorkspaceScope } from "./tenant-db";
 import type { JarvisVoicePrefsJson } from "./schema";
@@ -173,6 +176,24 @@ export type SynthesizeResult =
   | { kind: "audio"; buffer: Buffer; contentType: string; provider: string; note?: string }
   | { kind: "error"; status: number; reason: string };
 
+/**
+ * Atomic usage counter. Jarvis voices a streamed reply sentence by sentence, so several /speak
+ * requests run at once; a read-then-write update would lose counts.
+ */
+async function addVoiceChars(workspaceId: string, chars: number): Promise<void> {
+  const db = getMysqlDb();
+  if (!db) {
+    const tenant = withWorkspaceScope(workspaceId);
+    const ws = await tenant.workspace.get();
+    await tenant.workspace.update({ builtInVoiceCharsUsed: (ws?.builtInVoiceCharsUsed ?? 0) + chars });
+    return;
+  }
+  await db
+    .update(workspaces)
+    .set({ builtInVoiceCharsUsed: sql`${workspaces.builtInVoiceCharsUsed} + ${chars}` })
+    .where(eq(workspaces.id, workspaceId));
+}
+
 export async function synthesizeJarvisSpeech(
   workspaceId: string,
   rawText: string,
@@ -218,9 +239,7 @@ export async function synthesizeJarvisSpeech(
         return { kind: "error", status: 502, reason: "Built-in voice returned empty audio." };
       }
 
-      await tenant.workspace.update({
-        builtInVoiceCharsUsed: ent.charsUsed + text.length,
-      });
+      await addVoiceChars(workspaceId, text.length);
       await tenant.auditLogs.insert({
         actor: "Jarvis Voice Engine",
         action: "JARVIS_SPEAK_PLATFORM",
@@ -244,7 +263,7 @@ export async function synthesizeJarvisSpeech(
     try {
       const buffer = await edgeTtsSynthesize(text, persona.id, prefs.speed);
       if (buffer.length >= 100) {
-        await tenant.workspace.update({ builtInVoiceCharsUsed: ent.charsUsed + text.length });
+        await addVoiceChars(workspaceId, text.length);
         return { kind: "audio", buffer, contentType: "audio/mpeg", provider: "platform_edge_tts_fallback", note: byok.reason };
       }
     } catch {

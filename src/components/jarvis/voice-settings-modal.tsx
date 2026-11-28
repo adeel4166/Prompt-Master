@@ -190,8 +190,13 @@ export function unlockJarvisAudio(): void {
 /** Kept for API compatibility; output metering now uses a synthetic level (no Web Audio routing). */
 export function setJarvisAudioListener(_cb: ((el: HTMLAudioElement) => void) | null): void {}
 
+/** Streaming speech waits on these; stopJarvisSpeech() wakes them so nothing hangs. */
+const stopListeners = new Set<() => void>();
+
 export function stopJarvisSpeech(): void {
   speechGeneration++;
+  for (const l of Array.from(stopListeners)) l();
+  stopListeners.clear();
   if (sharedAudio) {
     try {
       sharedAudio.pause();
@@ -289,6 +294,265 @@ export async function playJarvisSpeech(
   }
 
   return { played: false, note: data.reason };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Streaming speech: Jarvis starts talking after its first sentence, not after the whole reply.
+// ─────────────────────────────────────────────────────────────────────────────
+
+type SpeechResult = { played: boolean; provider?: string; note?: string; blocked?: boolean };
+
+type FetchedSpeech =
+  | { kind: "audio"; blob: Blob; provider: string }
+  | { kind: "browser"; text: string; lang: string }
+  | { kind: "off" }
+  | { kind: "error"; reason: string };
+
+async function fetchSpeech(text: string, overridePrefs?: Partial<JarvisVoicePrefs>): Promise<FetchedSpeech> {
+  let res: Response;
+  try {
+    res = await fetch("/api/jarvis/speak", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, overridePrefs }),
+    });
+  } catch {
+    return { kind: "error", reason: "Network error while fetching the voice." };
+  }
+  const contentType = res.headers.get("content-type") || "";
+  if (res.ok && contentType.includes("audio/")) {
+    try {
+      return { kind: "audio", blob: await res.blob(), provider: res.headers.get("x-voice-provider") || "audio" };
+    } catch {
+      return { kind: "error", reason: "The voice audio was cut off." };
+    }
+  }
+  const data = (await res.json().catch(() => ({}))) as { mode?: string; fallback?: string; text?: string; reason?: string; lang?: string };
+  if (data.mode === "off") return { kind: "off" };
+  if (data.fallback === "browser_tts") return { kind: "browser", text: data.text || cleanTextForSpeech(text), lang: data.lang || "en-US" };
+  return { kind: "error", reason: data.reason || `Voice service error (${res.status})` };
+}
+
+/** Plays one clip on the shared (unlocked) audio element; resolves when it ends or is stopped. */
+function playBlobOnShared(blob: Blob, provider: string, gen: number): Promise<SpeechResult> {
+  if (gen !== speechGeneration) return Promise.resolve({ played: false, note: "stopped" });
+  const url = URL.createObjectURL(blob);
+  const audio = getSharedAudio()!;
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (r: SpeechResult) => {
+      if (done) return;
+      done = true;
+      audio.onended = null;
+      audio.onerror = null;
+      if (resolveActive === wrapped) resolveActive = null;
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      resolve(r);
+    };
+    const wrapped = (r: SpeechResult) => finish(r);
+    resolveActive = wrapped;
+    audio.onended = () => finish({ played: true, provider });
+    audio.onerror = () => finish({ played: false, provider, note: "The browser could not play the voice audio." });
+    audio.muted = false;
+    audio.src = url;
+    audio.play().catch((err: unknown) => {
+      const blocked = (err as { name?: string })?.name === "NotAllowedError";
+      finish({
+        played: false,
+        provider,
+        blocked,
+        note: blocked ? "Your browser blocked sound. Tap Speak on the reply to hear it." : "The browser could not play the voice audio.",
+      });
+    });
+  });
+}
+
+const HAS_SPEAKABLE = /[\p{L}\p{N}]/u;
+/** Sentence end: . ! ? ۔ ؟ followed by whitespace, or a line break. */
+const SENTENCE_END = /[.!?۔؟…](?=\s)|\n/g;
+/** Softer break for very long sentences: comma, Urdu comma, semicolon, colon or dash. */
+const SOFT_BREAK = /[,،;:–—](?=\s)/g;
+
+function lastMatchEnd(re: RegExp, text: string, from: number, to: number): number {
+  re.lastIndex = 0;
+  let best = -1;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    const end = m.index + m[0].length;
+    if (end > to) break;
+    if (end >= from) best = end;
+  }
+  return best;
+}
+
+function firstMatchEnd(re: RegExp, text: string, from: number): number {
+  re.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    const end = m.index + m[0].length;
+    if (end >= from) return end;
+  }
+  return -1;
+}
+
+export interface JarvisSpeechStream {
+  /** Adds streamed reply text; complete sentences are voiced right away. */
+  push(text: string): void;
+  /** No more text is coming. Resolves once everything has been spoken (or speech was stopped). */
+  finish(): Promise<SpeechResult>;
+  /** True once any reply text was handed to the stream. */
+  readonly hasText: boolean;
+}
+
+/**
+ * Speaks a reply while it is still being written. Text is cut into sentences; each sentence's
+ * audio is requested as soon as it is complete (two at a time) and played in order on the shared
+ * audio element, so there is no gap between sentences. stopJarvisSpeech() stops it.
+ */
+export function createJarvisSpeechStream(
+  overridePrefs: Partial<JarvisVoicePrefs> | undefined,
+  hooks: { onPlaybackStart?: () => void } = {}
+): JarvisSpeechStream {
+  stopJarvisSpeech();
+  const gen = speechGeneration;
+  let buffer = "";
+  let ended = false;
+  let hasText = false;
+  let chunkCount = 0;
+  const queue: { text: string; audio: Promise<FetchedSpeech> | null }[] = [];
+  let inFlight = 0;
+  let wake: (() => void) | null = null;
+  const notify = () => {
+    const w = wake;
+    wake = null;
+    w?.();
+  };
+
+  const startFetches = () => {
+    for (const item of queue) {
+      if (inFlight >= 2) break;
+      if (item.audio) continue;
+      inFlight++;
+      item.audio = fetchSpeech(item.text, overridePrefs).finally(() => {
+        inFlight--;
+        startFetches();
+      });
+    }
+    notify();
+  };
+
+  const enqueue = (text: string) => {
+    const t = text.trim();
+    if (!t || !HAS_SPEAKABLE.test(t)) return;
+    chunkCount++;
+    queue.push({ text: t, audio: null });
+    startFetches();
+  };
+
+  /** Moves complete pieces from the buffer into the queue. */
+  const cut = (final: boolean) => {
+    for (;;) {
+      if (!buffer) break;
+      // The first piece is short so Jarvis starts talking fast; later ones are longer (fewer requests).
+      const minLen = chunkCount === 0 ? 2 : 90;
+      const maxLen = chunkCount === 0 ? 160 : 320;
+      let end = firstMatchEnd(SENTENCE_END, buffer, minLen);
+      if (end > maxLen) end = -1;
+      if (end < 0 && buffer.length > maxLen) {
+        end = lastMatchEnd(SENTENCE_END, buffer, minLen, maxLen);
+        if (end < 0) end = lastMatchEnd(SOFT_BREAK, buffer, Math.min(minLen, 40), maxLen);
+        if (end < 0) {
+          const sp = buffer.lastIndexOf(" ", maxLen);
+          end = sp > 20 ? sp + 1 : maxLen;
+        }
+      }
+      if (end < 0) break;
+      enqueue(buffer.slice(0, end));
+      buffer = buffer.slice(end);
+    }
+    if (final && buffer) {
+      enqueue(buffer);
+      buffer = "";
+    }
+  };
+
+  let onStop: () => void = () => {};
+  const stopped = new Promise<null>((r) => {
+    onStop = () => {
+      r(null);
+      notify();
+    };
+  });
+  stopListeners.add(onStop);
+
+  const player = (async (): Promise<SpeechResult> => {
+    let playedAny = false;
+    let provider: string | undefined;
+    let note: string | undefined;
+    let blocked = false;
+    let index = 0;
+    for (;;) {
+      if (gen !== speechGeneration) return { played: playedAny, note: "stopped" };
+      const item = queue[index];
+      if (!item || !item.audio) {
+        if (ended && index >= queue.length) break;
+        await new Promise<void>((r) => (wake = r));
+        continue;
+      }
+      const got = await Promise.race([item.audio, stopped]);
+      index++;
+      if (!got || gen !== speechGeneration) return { played: playedAny, note: "stopped" };
+      if (got.kind === "off") continue;
+      if (!playedAny) hooks.onPlaybackStart?.();
+      let r: SpeechResult;
+      if (got.kind === "audio") {
+        r = await playBlobOnShared(got.blob, got.provider, gen);
+      } else if (got.kind === "browser") {
+        const ok = await speakInBrowser(got.text, got.lang, overridePrefs?.speed ?? 1.0);
+        r = { played: ok, provider: "browser_tts", note: ok ? undefined : "This browser has no built-in voice for that language." };
+      } else {
+        // Server voice failed for this sentence (quota, provider error): use the device voice for it.
+        const clean = cleanTextForSpeech(item.text);
+        const lang = overridePrefs?.voiceId
+          ? pickVoiceForText(clean, { voiceId: overridePrefs.voiceId, urduVoiceId: overridePrefs.urduVoiceId, autoLanguage: overridePrefs.autoLanguage }).lang
+          : "en-US";
+        const ok = await speakInBrowser(clean, lang, overridePrefs?.speed ?? 1.0);
+        r = { played: ok, provider: "browser_tts", note: `${got.reason}${ok ? " (used your device voice instead)" : ""}` };
+      }
+      if (r.note === "stopped" || gen !== speechGeneration) return { played: playedAny, note: "stopped" };
+      if (r.played) {
+        playedAny = true;
+        provider = r.provider;
+      }
+      if (r.note && !note) note = r.note;
+      if (r.blocked) {
+        // The browser refuses sound until the next tap; trying the remaining sentences would fail too.
+        blocked = true;
+        break;
+      }
+    }
+    return { played: playedAny, provider, note, blocked };
+  })().finally(() => stopListeners.delete(onStop));
+
+  return {
+    push(text: string) {
+      if (ended || gen !== speechGeneration || !text) return;
+      hasText = true;
+      buffer += text;
+      cut(false);
+    },
+    finish() {
+      if (!ended) {
+        ended = true;
+        cut(true);
+        notify();
+      }
+      return player;
+    },
+    get hasText() {
+      return hasText;
+    },
+  };
 }
 
 export function JarvisVoiceSettingsModal({

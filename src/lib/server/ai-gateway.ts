@@ -42,6 +42,11 @@ export interface ModelCallInput {
   priority?: "low" | "medium" | "high" | "critical";
   /** Skip smart routing / auto-fallback (e.g. explicit model tests). */
   skipRouting?: boolean;
+  /**
+   * Receives the reply text live, as the provider writes it (API streaming / Claude CLI stream-json).
+   * Runtimes that can't stream (Codex, Gemini CLI) never call it; the full text is still returned.
+   */
+  onDelta?: (text: string) => void;
 }
 
 export interface ModelImageInput {
@@ -425,12 +430,21 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
               { type: "text" as const, text: safeUser },
             ]
           : safeUser;
-        const msg = await client.messages.create({
+        const params = {
           model: apiModel,
           max_tokens: maxTokens,
           system: safeSystem,
-          messages: [...safeHistory, { role: "user", content: userContent }],
-        });
+          messages: [...safeHistory, { role: "user" as const, content: userContent }],
+        };
+        let msg: Anthropic.Message;
+        if (input.onDelta) {
+          const onDelta = input.onDelta;
+          const stream = client.messages.stream(params);
+          stream.on("text", (t: string) => onDelta(t));
+          msg = await stream.finalMessage();
+        } else {
+          msg = await client.messages.create(params);
+        }
         responseText = msg.content
           .filter((b) => b.type === "text")
           .map((b) => (b.type === "text" ? b.text : ""))
@@ -440,10 +454,7 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
         cachedTokens = msg.usage.cache_read_input_tokens ?? 0;
       } else if (provider === "openai") {
         const client = new OpenAI({ apiKey: decryptedKey });
-        const res = await client.chat.completions.create({
-          model: apiModel,
-          max_completion_tokens: maxTokens,
-          messages: [
+        const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
             { role: "system", content: safeSystem },
             ...safeHistory,
             images.length
@@ -458,15 +469,37 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
                   ],
                 }
               : { role: "user" as const, content: safeUser },
-          ],
-        });
-        responseText = res.choices[0]?.message?.content ?? "";
-        inputTokens = res.usage?.prompt_tokens ?? 0;
-        outputTokens = res.usage?.completion_tokens ?? 0;
-        cachedTokens = res.usage?.prompt_tokens_details?.cached_tokens ?? 0;
+        ];
+        if (input.onDelta) {
+          const stream = await client.chat.completions.create({
+            model: apiModel,
+            max_completion_tokens: maxTokens,
+            messages,
+            stream: true,
+            stream_options: { include_usage: true },
+          });
+          for await (const chunk of stream) {
+            const t = chunk.choices[0]?.delta?.content ?? "";
+            if (t) {
+              responseText += t;
+              input.onDelta(t);
+            }
+            if (chunk.usage) {
+              inputTokens = chunk.usage.prompt_tokens ?? 0;
+              outputTokens = chunk.usage.completion_tokens ?? 0;
+              cachedTokens = chunk.usage.prompt_tokens_details?.cached_tokens ?? 0;
+            }
+          }
+        } else {
+          const res = await client.chat.completions.create({ model: apiModel, max_completion_tokens: maxTokens, messages });
+          responseText = res.choices[0]?.message?.content ?? "";
+          inputTokens = res.usage?.prompt_tokens ?? 0;
+          outputTokens = res.usage?.completion_tokens ?? 0;
+          cachedTokens = res.usage?.prompt_tokens_details?.cached_tokens ?? 0;
+        }
       } else if (provider === "google") {
         const ai = new GoogleGenAI({ apiKey: decryptedKey });
-        const res = await ai.models.generateContent({
+        const req = {
           model: apiModel,
           contents: [
             ...safeHistory.map((t) => ({ role: t.role === "assistant" ? "model" : "user", parts: [{ text: t.content }] })),
@@ -479,11 +512,28 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
             },
           ],
           config: { systemInstruction: safeSystem, maxOutputTokens: maxTokens },
-        });
-        responseText = res.text ?? "";
-        inputTokens = res.usageMetadata?.promptTokenCount ?? 0;
-        outputTokens = res.usageMetadata?.candidatesTokenCount ?? 0;
-        cachedTokens = res.usageMetadata?.cachedContentTokenCount ?? 0;
+        };
+        if (input.onDelta) {
+          const stream = await ai.models.generateContentStream(req);
+          for await (const chunk of stream) {
+            const t = chunk.text ?? "";
+            if (t) {
+              responseText += t;
+              input.onDelta(t);
+            }
+            if (chunk.usageMetadata) {
+              inputTokens = chunk.usageMetadata.promptTokenCount ?? inputTokens;
+              outputTokens = chunk.usageMetadata.candidatesTokenCount ?? outputTokens;
+              cachedTokens = chunk.usageMetadata.cachedContentTokenCount ?? cachedTokens;
+            }
+          }
+        } else {
+          const res = await ai.models.generateContent(req);
+          responseText = res.text ?? "";
+          inputTokens = res.usageMetadata?.promptTokenCount ?? 0;
+          outputTokens = res.usageMetadata?.candidatesTokenCount ?? 0;
+          cachedTokens = res.usageMetadata?.cachedContentTokenCount ?? 0;
+        }
       } else {
         await fail("NO_PROVIDER_CONNECTED", `Provider "${provider}" is not a text-generation provider.`);
       }
@@ -540,6 +590,7 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
                 : undefined,
             images,
             timeoutMs: input.cliTimeoutMs ?? 120_000,
+            onDelta: input.onDelta,
           })
         : ({ ok: false, error: `${provider} has no CLI runtime.` } as const);
     if (!cli.ok) {

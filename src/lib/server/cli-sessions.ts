@@ -254,8 +254,14 @@ export async function runWorkspaceCli(opts: {
   model?: string;
   /** Images for the prompt. Claude gets them as stream-json image blocks, Codex via `-i <file>`. */
   images?: { mediaType: string; base64: string }[];
+  /**
+   * Live text as the model writes it. Claude streams real token deltas
+   * (stream-json + --include-partial-messages). Codex/Gemini have no streaming mode, so they
+   * deliver the whole reply at the end (the caller handles that).
+   */
+  onDelta?: (text: string) => void;
 }): Promise<CliRunResult> {
-  const { workspaceId, provider, meta, timeoutMs, systemPrompt, model } = opts;
+  const { workspaceId, provider, meta, timeoutMs, systemPrompt, model, onDelta } = opts;
   const images = opts.images ?? [];
   const prompt =
     systemPrompt && provider !== "anthropic" ? `${systemPrompt}\n\n${opts.prompt}` : opts.prompt;
@@ -288,7 +294,9 @@ export async function runWorkspaceCli(opts: {
     }
   }
   // Claude: images need structured input, so switch to stream-json for that call.
-  const claudeStream = provider === "anthropic" && images.length > 0;
+  const claudeStreamInput = provider === "anthropic" && images.length > 0;
+  // stream-json output: needed for image input, and to deliver live text deltas.
+  const claudeStream = provider === "anthropic" && (claudeStreamInput || Boolean(onDelta));
   const args =
     provider === "anthropic"
       ? [
@@ -301,7 +309,9 @@ export async function runWorkspaceCli(opts: {
           "--no-session-persistence",
           ...(systemPrompt ? ["--system-prompt", systemPrompt] : []),
           ...(model ? ["--model", model] : []),
-          ...(claudeStream ? ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"] : []),
+          ...(claudeStreamInput ? ["--input-format", "stream-json"] : []),
+          ...(claudeStream ? ["--output-format", "stream-json", "--verbose"] : []),
+          ...(claudeStream && onDelta ? ["--include-partial-messages"] : []),
         ]
       : provider === "openai"
       ? [
@@ -342,8 +352,26 @@ export async function runWorkspaceCli(opts: {
         } catch {}
         finish({ ok: false, error: `${binary} CLI timed out after ${Math.round(timeoutMs / 1000)}s.` });
       }, timeoutMs);
+      let lineBuf = "";
       child.stdout?.on("data", (d: Buffer) => {
-        stdout += d.toString("utf8");
+        const chunk = d.toString("utf8");
+        stdout += chunk;
+        if (!claudeStream || !onDelta) return;
+        lineBuf += chunk;
+        let nl: number;
+        while ((nl = lineBuf.indexOf("\n")) >= 0) {
+          const line = lineBuf.slice(0, nl).trim();
+          lineBuf = lineBuf.slice(nl + 1);
+          if (!line.startsWith("{")) continue;
+          try {
+            const ev = JSON.parse(line) as { type?: string; event?: { type?: string; delta?: { type?: string; text?: string } } };
+            if (ev.type === "stream_event" && ev.event?.type === "content_block_delta" && ev.event.delta?.type === "text_delta" && ev.event.delta.text) {
+              onDelta(ev.event.delta.text);
+            }
+          } catch {
+            // not a complete JSON event
+          }
+        }
       });
       child.stderr?.on("data", (d: Buffer) => {
         stderr += d.toString("utf8");
@@ -392,7 +420,7 @@ export async function runWorkspaceCli(opts: {
         }
       });
       child.stdin?.on("error", () => {});
-      if (claudeStream) {
+      if (claudeStreamInput) {
         const content = [
           ...images.map((img) => ({
             type: "image",
