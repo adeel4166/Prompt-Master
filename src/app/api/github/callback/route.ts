@@ -26,7 +26,8 @@ export async function GET(request: Request) {
       actor: session.name,
     });
 
-    const redirectUrl = new URL("/app/connectors", url.origin);
+    const appBase = process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/, "") || url.origin;
+    const redirectUrl = new URL("/app/connectors", appBase);
     redirectUrl.searchParams.set("github", setupAction);
     return NextResponse.redirect(redirectUrl);
   } catch (err) {

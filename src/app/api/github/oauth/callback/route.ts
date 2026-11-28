@@ -104,10 +104,11 @@ export async function GET(request: Request) {
       actor: session.name,
     });
 
+    const appBase = process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/, "") || url.origin;
     const dest =
       parsedState.target === "onboarding"
-        ? new URL("/onboarding?step=3&github=connected", url.origin)
-        : new URL("/app/connectors?github=connected", url.origin);
+        ? new URL("/onboarding?step=3&github=connected", appBase)
+        : new URL("/app/connectors?github=connected", appBase);
     return NextResponse.redirect(dest);
   } catch (err) {
     return NextResponse.json({ error: (err as Error).message }, { status: 500 });
