@@ -1,0 +1,82 @@
+# Autonomous AI Software House Control Plane
+
+Full-stack multi-tenant AI software house control plane built on **Next.js 15 (App Router)**, **MySQL 8+ (`mysql2` + Drizzle ORM)**, **Redis + BullMQ**, **Docker Ephemeral Sandboxes**, and a **24/7 Discord Bot (`discord.js`)**.
+
+---
+
+## Architecture (3 Production Processes)
+
+1. **`pm-web` (Next.js Server):** Dashboard UI, HTTP-only session auth + RFC 6238 TOTP 2FA, deterministic Policy Engine, Unified AI Gateway (BYOK API keys + CLI OAuth sessions), GitHub App PR workflow, HR Evaluator, Golden Tasks Gatekeeper, Knowledge Base RAG, and Billing/Reports APIs.
+2. **`pm-worker` (`src/worker/index.ts`):** Standalone BullMQ worker consuming `pm-task-execution` jobs from Redis and executing the 3-agent loop (**Developer → QA Quality Gate → Reviewer**) inside tenant-isolated ephemeral Docker sandboxes (with automatic `finally` teardown).
+3. **`pm-bot` (`src/bot/index.ts`):** Persistent 24/7 `discord.js` gateway bot resolving `guild_id -> workspace_id` for `/status`, `/task`, `/agents`, `/kill`, interactive Green/Yellow approval buttons (with strict dashboard TOTP 2FA redirect on Red approvals), and `#jarvis-ceo` thread replies.
+
+---
+
+## Environment Variables (`.env`)
+
+```env
+DATABASE_URL="mysql://root:password@127.0.0.1:3306/promptmaster"
+REDIS_URL="redis://127.0.0.1:6379"
+AUTH_SECRET="replace-with-strong-random-secret"
+MASTER_ENCRYPTION_KEY="64-hex-char-aes-256-key"
+NEXT_PUBLIC_APP_URL="https://app.yourdomain.com"
+
+# Optional Live Integrations
+GITHUB_INSTALLATION_TOKEN=""
+DISCORD_BOT_TOKEN=""
+DISCORD_GUILD_ID=""
+DISCORD_APPROVALS_CHANNEL_ID=""
+DISCORD_UPDATES_CHANNEL_ID=""
+DISCORD_JARVIS_CHANNEL_ID=""
+```
+
+---
+
+## Local Development
+
+```bash
+npm install
+npm run db:push
+npm run db:seed
+
+# Terminal 1 — Next.js Web & API
+npm run dev
+
+# Terminal 2 — Standalone BullMQ Worker (requires Redis)
+npm run worker:dev
+
+# Terminal 3 — 24/7 Discord Control Plane Bot (requires DISCORD_BOT_TOKEN)
+npm run bot:dev
+```
+
+---
+
+## Linux VPS Production Deployment (Ubuntu 22.04+ + PM2)
+
+```bash
+# 1. Install Node.js 20, MySQL 8, Redis 7, Docker, and PM2
+sudo apt update && sudo apt install -y mysql-server redis-server docker.io git
+sudo npm install -g pm2
+
+# 2. Clone & configure .env
+git clone <your-repo-url> /var/www/prompt-master
+cd /var/www/prompt-master
+cp .env.example .env   # fill DATABASE_URL, REDIS_URL, MASTER_ENCRYPTION_KEY, DISCORD_BOT_TOKEN
+
+# 3. Install dependencies, push MySQL schema, seed, and build
+npm ci
+npm run db:push
+npm run db:seed
+npm run build
+
+# 4. Launch all 3 services under PM2 (web + BullMQ worker + 24/7 Discord bot)
+pm2 start ecosystem.config.cjs
+pm2 save
+pm2 startup
+```
+
+### Docker Build (Optional)
+```bash
+docker build -t prompt-master:latest .
+docker run -d --name pm-web -p 3000:3000 --env-file .env prompt-master:latest
+```

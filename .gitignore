@@ -1,0 +1,19 @@
+# Dependencies
+node_modules/
+
+# Next.js build output
+.next/
+out/
+
+# Environment secrets (NEVER commit!)
+.env
+.env.local
+.env.*.local
+
+# Local HTTPS dev certs
+certs/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

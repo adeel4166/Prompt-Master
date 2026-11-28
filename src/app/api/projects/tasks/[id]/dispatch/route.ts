@@ -1,0 +1,51 @@
+import { NextResponse } from "next/server";
+import { requireSession } from "@/lib/server/auth";
+import { enqueueTaskExecution } from "@/lib/server/queue";
+import { withWorkspaceScope } from "@/lib/server/tenant-db";
+
+/**
+ * Dispatches a project task to the BullMQ Redis worker (`pm-task-execution`)
+ * to execute the 3-agent pipeline (Developer -> QA -> Reviewer) inside an ephemeral sandbox.
+ */
+export async function POST(_request: Request, context: { params: Promise<{ id: string }> }) {
+  try {
+    const session = await requireSession();
+    const { id } = await context.params;
+    const tenant = withWorkspaceScope(session.workspaceId);
+
+    const task = await tenant.projectTasks.getById(id);
+    if (!task) {
+      return NextResponse.json({ error: "Project task not found" }, { status: 404 });
+    }
+
+    const ws = await tenant.workspace.get();
+    if (ws?.companyPaused) {
+      return NextResponse.json(
+        { error: "Workspace Emergency Off is active. Resume operations before dispatching tasks." },
+        { status: 409 }
+      );
+    }
+
+    const queued = await enqueueTaskExecution({
+      workspaceId: session.workspaceId,
+      projectId: task.projectId,
+      taskId: task.id,
+      triggeredBy: session.name,
+    });
+
+    await tenant.projectTasks.update(task.id, {
+      kanbanStage: "in_progress",
+      branchName: task.branchName || `agent/${task.id}`,
+    });
+
+    return NextResponse.json({
+      ok: true,
+      taskId: task.id,
+      branchName: task.branchName || `agent/${task.id}`,
+      jobId: queued.jobId,
+      transport: queued.transport,
+    });
+  } catch (err) {
+    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+  }
+}

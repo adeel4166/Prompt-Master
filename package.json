@@ -1,0 +1,51 @@
+{
+  "name": "prompt-master",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "dev:https": "next dev --experimental-https --experimental-https-key certs/key.pem --experimental-https-cert certs/cert.pem -H 0.0.0.0",
+    "build": "next build",
+    "start": "next start",
+    "lint": "next lint",
+    "typecheck": "tsc --noEmit",
+    "db:generate": "drizzle-kit generate",
+    "db:push": "drizzle-kit push",
+    "db:seed": "npx tsx scripts/seed.ts",
+    "worker:dev": "npx --yes tsx src/worker/index.ts",
+    "bot:dev": "npx --yes tsx src/bot/index.ts"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.14.0",
+    "@google/genai": "^3.6.1",
+    "@types/nodemailer": "^8.0.2",
+    "bullmq": "^6.7.10",
+    "clsx": "^2.1.1",
+    "discord.js": "^14.28.1",
+    "drizzle-orm": "^0.45.4",
+    "edge-tts-universal": "^1.4.0",
+    "ioredis": "^6.1.0",
+    "lucide-react": "^0.475.0",
+    "mysql2": "^3.24.6",
+    "next": "^15.2.4",
+    "nodemailer": "^10.6.1",
+    "openai": "^7.65.0",
+    "otpauth": "^9.6.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "recharts": "^2.15.1",
+    "tailwind-merge": "^3.0.1",
+    "zod": "^4.6.7",
+    "zustand": "^5.0.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "autoprefixer": "^10.4.20",
+    "drizzle-kit": "^0.31.11",
+    "postcss": "^8.5.3",
+    "tailwindcss": "^3.4.17",
+    "typescript": "^5.7.3"
+  }
+}

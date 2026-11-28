@@ -1,0 +1,111 @@
+import fs from "node:fs";
+import path from "node:path";
+import { Worker } from "bullmq";
+import IORedis from "ioredis";
+
+// Auto-load .env when running standalone via `npm run worker:dev`
+const envPath = path.resolve(process.cwd(), ".env");
+if (fs.existsSync(envPath)) {
+  for (const line of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+    if (m && !process.env[m[1]]) {
+      process.env[m[1]] = m[2].replace(/^["']|["']$/g, "");
+    }
+  }
+}
+
+import { executeThreeAgentPipeline } from "../lib/server/pipeline";
+import { TASK_QUEUE_NAME, type TaskExecutionJobPayload, getRedisUrl } from "../lib/server/queue";
+import { withWorkspaceScope } from "../lib/server/tenant-db";
+
+const concurrency = Math.max(1, Number(process.env.WORKER_CONCURRENCY || "2"));
+
+async function startWorker() {
+  const redisUrl = getRedisUrl();
+  console.log(`[pm-worker] Starting BullMQ worker on queue "${TASK_QUEUE_NAME}" (${redisUrl}), concurrency=${concurrency}`);
+
+  const connection = new IORedis(redisUrl, {
+    maxRetriesPerRequest: null,
+    enableReadyCheck: false,
+    retryStrategy(times) {
+      return Math.min(times * 2000, 10000);
+    },
+  });
+
+  let lastErrLoggedAt = 0;
+  connection.on("error", (err) => {
+    const now = Date.now();
+    if (now - lastErrLoggedAt < 5000) return;
+    lastErrLoggedAt = now;
+    const code = (err as { code?: string }).code || "";
+    if (code === "ECONNREFUSED" || err.message.includes("ECONNREFUSED")) {
+      console.error(
+        `[pm-worker] Cannot reach Redis at ${redisUrl} (ECONNREFUSED). Start Redis (e.g. "docker run -d --name pm-redis -p 6379:6379 redis:7-alpine") or set REDIS_URL in .env. Retrying...`
+      );
+    } else {
+      console.error(`[pm-worker] Redis error: ${err.message}`);
+    }
+  });
+
+  connection.on("ready", () => {
+    console.log(`[pm-worker] Connected to Redis (${redisUrl}) and listening for jobs.`);
+  });
+
+  const worker = new Worker<TaskExecutionJobPayload>(
+    TASK_QUEUE_NAME,
+    async (job) => {
+      const { workspaceId, projectId, taskId, triggeredBy } = job.data;
+      console.log(
+        `[pm-worker] Job ${job.id} picked up — workspace=${workspaceId} project=${projectId} task=${taskId}`
+      );
+
+      const res = await executeThreeAgentPipeline({
+        workspaceId,
+        projectId,
+        taskId,
+        triggeredBy,
+      });
+
+      console.log(
+        `[pm-worker] Job ${job.id} completed — PR #${res.prNumber} (${res.approvalId}), mode=${res.sandboxMode}, evidence=${res.evidenceIds.length}`
+      );
+      return res;
+    },
+    {
+      connection,
+      concurrency,
+    }
+  );
+
+  worker.on("failed", async (job, err) => {
+    console.error(`[pm-worker] Job ${job?.id ?? "unknown"} failed:`, err.message);
+    if (job?.data?.workspaceId) {
+      const tenant = withWorkspaceScope(job.data.workspaceId);
+      await tenant.alerts
+        .insert({
+          agentId: null,
+          severity: "warning",
+          category: "quality_failure",
+          title: `Background worker failed on task ${job.data.taskId}`,
+          description: err.message,
+          resolved: false,
+        })
+        .catch(() => {});
+    }
+  });
+
+  const shutdown = async (signal: string) => {
+    console.log(`[pm-worker] Received ${signal}, shutting down gracefully...`);
+    await worker.close();
+    connection.disconnect();
+    process.exit(0);
+  };
+
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+}
+
+startWorker().catch((err) => {
+  console.error("[pm-worker] Fatal startup error:", err);
+  process.exit(1);
+});
