@@ -28,7 +28,18 @@ import {
   Pause,
   Sparkles,
   RefreshCw,
+  Paperclip,
+  FileText,
+  ImageIcon,
+  X,
+  Loader2,
+  Users,
+  Gavel,
+  MessagesSquare,
+  Eraser,
 } from "lucide-react";
+import { JarvisCommandCenter, type CommandCenterTab } from "@/components/jarvis/jarvis-command-center";
+import { LISTEN_LANGUAGES } from "@/lib/voice-catalog";
 import { useWorkspaceStore } from "@/lib/store";
 import {
   JarvisVoiceSettingsModal,
@@ -42,10 +53,29 @@ import { Badge, Button } from "@/components/ui/primitives";
 import { formatCurrency, formatRelativeTime, formatTokens } from "@/lib/utils";
 import type { JarvisExecutedAction } from "@/lib/server/jarvis";
 
+interface JarvisAttachmentRef {
+  id: string;
+  name: string;
+  mimeType: string;
+  kind: "image" | "pdf" | "text" | "document";
+  sizeBytes: number;
+}
+
+interface PendingAttachment {
+  localId: string;
+  name: string;
+  kind: "image" | "pdf" | "text" | "document" | "unknown";
+  previewUrl?: string;
+  status: "uploading" | "ready" | "error";
+  error?: string;
+  ref?: JarvisAttachmentRef;
+}
+
 interface RichJarvisMessage {
   id: string;
   sender: "user" | "jarvis";
   text: string;
+  attachments?: JarvisAttachmentRef[];
   spokenReply?: string;
   timestamp: string;
   actionLink?: { label: string; href: string };
@@ -84,13 +114,17 @@ interface BrowserSpeechRecognition {
 }
 
 const EXECUTIVE_PROTOCOLS = [
-  { label: "Executive Briefing", command: "Give me a full executive briefing", icon: Radio },
-  { label: "Diagnose Stuck Agents", command: "Which agents are stuck right now and why?", icon: AlertTriangle },
-  { label: "Pause Stuck Fleet", command: "Pause all stuck agents", icon: Pause },
-  { label: "Audit Token Burn", command: "How is our token budget and API spend today?", icon: BarChart3 },
-  { label: "Review Red Approvals", command: "Summarize pending approvals and Red 2FA items", icon: ShieldCheck },
-  { label: "HR Coaching Scan", command: "Who needs training?", icon: Cpu },
+  { label: "Executive Briefing", command: "Give me a full executive briefing of the company", icon: Radio },
+  { label: "Audit All Agents", command: "Audit every agent and tell me who is performing well and who needs attention", icon: ShieldCheck },
+  { label: "Daily Stand-up Meeting", command: "Hold a stand-up meeting with all agents now about today's priorities and turn the action items into tasks", icon: Users },
+  { label: "Diagnose Stuck Agents", command: "Which agents are stuck right now and why? Pause the stuck ones.", icon: AlertTriangle },
+  { label: "Issue a Directive", command: "Issue a company-wide directive: every agent reports blockers immediately and gives clear deadlines", icon: Gavel },
+  { label: "Audit Token Burn", command: "How is our token budget and API spend this month?", icon: BarChart3 },
+  { label: "Agents Sync-up", command: "Get the agents to talk to each other and coordinate on their open tasks, then summarize", icon: MessagesSquare },
+  { label: "Review Approvals", command: "Summarize pending approvals and high-risk items", icon: Cpu },
 ];
+
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
 
 export default function JarvisPage() {
   const company = useWorkspaceStore((s) => s.company);
@@ -108,11 +142,25 @@ export default function JarvisPage() {
   messagesRef.current = messages;
 
   const [input, setInput] = useState("");
-  const [suggestedFollowups, setSuggestedFollowups] = useState<string[]>([
+  const [suggestedFollowups] = useState<string[]>([
     "Give me a full executive briefing",
-    "Which agents are stuck right now and why?",
-    "How is our token budget and API spend today?",
+    "Audit my agents",
+    "Arrange a meeting with my team",
   ]);
+  const [tabParam, setTabParam] = useState<string | null>(null);
+  useEffect(() => {
+    // Read ?tab= on the client (links from Jarvis replies, e.g. /app/jarvis?tab=meetings).
+    const read = () => setTabParam(new URLSearchParams(window.location.search).get("tab"));
+    read();
+    window.addEventListener("popstate", read);
+    return () => window.removeEventListener("popstate", read);
+  }, []);
+  const ccTab: CommandCenterTab = tabParam === "directives" || tabParam === "comms" ? tabParam : "meetings";
+  const [ccRefresh, setCcRefresh] = useState(0);
+  const [pending, setPending] = useState<PendingAttachment[]>([]);
+  const [dragOver, setDragOver] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
   const [coreState, setCoreState] = useState<JarvisCoreState>("idle");
   const [audioLevel, setAudioLevel] = useState(0);
   const [interimTranscript, setInterimTranscript] = useState("");
@@ -131,14 +179,25 @@ export default function JarvisPage() {
   const handsFreeRef = useRef(handsFree);
   handsFreeRef.current = handsFree;
 
-  // Load workspace voice entitlement + preferences
+  // Load workspace voice entitlement + preferences, and this user's saved Jarvis conversation
   useEffect(() => {
     void fetch("/api/jarvis/voice")
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        if (d) setVoiceState(d as VoiceEntitlementState);
+        if (d) {
+          const v = d as VoiceEntitlementState;
+          setVoiceState(v);
+          if (v.prefs.listenLang) setSpeechLang(v.prefs.listenLang);
+        }
       })
       .catch(() => {});
+    void fetch("/api/jarvis/history")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.messages) setMessages(d.messages as RichJarvisMessage[]);
+      })
+      .catch(() => {})
+      .finally(() => setHistoryLoaded(true));
 
     if (typeof window !== "undefined") {
       const w = window as unknown as {
@@ -162,6 +221,10 @@ export default function JarvisPage() {
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (tabParam) document.getElementById("jarvis-command-center")?.scrollIntoView({ behavior: "smooth" });
+  }, [tabParam]);
 
   // Scroll transcript on new messages
   useEffect(() => {
@@ -291,8 +354,8 @@ export default function JarvisPage() {
   }, [coreState, stopMeter]);
 
   const speakText = useCallback(
-    async (text: string, autoRelisten = false) => {
-      if (!voiceState || voiceState.prefs.mode === "off") {
+    async (text: string, autoRelisten = false, force = false) => {
+      if (!voiceState || voiceState.prefs.mode === "off" || (!force && voiceState.prefs.autoSpeak === false)) {
         setCoreState("idle");
         return;
       }
@@ -309,25 +372,76 @@ export default function JarvisPage() {
     [voiceState]
   );
 
+  const uploadFiles = useCallback(
+    async (files: File[]) => {
+      for (const file of files.slice(0, 10)) {
+        const localId = `p-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const isImage = file.type.startsWith("image/");
+        const kind: PendingAttachment["kind"] = isImage
+          ? "image"
+          : file.type === "application/pdf"
+          ? "pdf"
+          : /\.docx$/i.test(file.name)
+          ? "document"
+          : "text";
+        const name = file.name || (isImage ? "screenshot.png" : "file");
+        if (file.size > MAX_FILE_BYTES) {
+          pushToast({ title: "File too large", description: `${name} is over 20 MB.`, variant: "warning" });
+          continue;
+        }
+        const previewUrl = isImage ? URL.createObjectURL(file) : undefined;
+        setPending((prev) => [...prev, { localId, name, kind, previewUrl, status: "uploading" }]);
+        try {
+          const fd = new FormData();
+          fd.append("file", file, name);
+          const res = await fetch("/api/jarvis/attachments", { method: "POST", body: fd });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || `Upload failed (${res.status})`);
+          setPending((prev) => prev.map((p) => (p.localId === localId ? { ...p, status: "ready", ref: data.attachment } : p)));
+          if (data.attachment?.note) pushToast({ title: name, description: data.attachment.note, variant: "warning" });
+        } catch (err) {
+          setPending((prev) =>
+            prev.map((p) => (p.localId === localId ? { ...p, status: "error", error: (err as Error).message } : p))
+          );
+          pushToast({ title: `Could not attach ${name}`, description: (err as Error).message, variant: "destructive" });
+        }
+      }
+    },
+    [pushToast]
+  );
+
+  const removePending = (localId: string) => {
+    setPending((prev) => {
+      const p = prev.find((x) => x.localId === localId);
+      if (p?.previewUrl) URL.revokeObjectURL(p.previewUrl);
+      return prev.filter((x) => x.localId !== localId);
+    });
+  };
+
   const sendCommand = useCallback(
     async (rawText: string) => {
       const clean = rawText.trim();
-      if (!clean) return;
+      const ready = pending.filter((p) => p.status === "ready" && p.ref).map((p) => p.ref!) as JarvisAttachmentRef[];
+      if (pending.some((p) => p.status === "uploading")) {
+        pushToast({ title: "Please wait", description: "Files are still uploading.", variant: "warning" });
+        return;
+      }
+      if (!clean && ready.length === 0) return;
 
       stopJarvisSpeech();
       getAudioCtx();
       setInput("");
       setInterimTranscript("");
+      pending.forEach((p) => p.previewUrl && URL.revokeObjectURL(p.previewUrl));
+      setPending([]);
 
       const userMsg: RichJarvisMessage = {
         id: `u-${Date.now()}`,
         sender: "user",
-        text: clean,
+        text: clean || "Please look at the attached file(s).",
+        attachments: ready,
         timestamp: new Date().toISOString(),
       };
-      const history = messagesRef.current
-        .slice(-20)
-        .map((m) => ({ role: m.sender === "user" ? ("user" as const) : ("assistant" as const), content: m.text }));
       setMessages((prev) => [...prev, userMsg]);
       setCoreState("thinking");
 
@@ -335,25 +449,23 @@ export default function JarvisPage() {
         const res = await fetch("/api/jarvis/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: clean, history }),
+          body: JSON.stringify({ message: clean, attachmentIds: ready.map((r) => r.id) }),
         });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) {
-          throw new Error(data.error || "Jarvis request failed");
+          throw new Error(data.error || `Jarvis request failed (${res.status})`);
         }
 
         const actions: JarvisExecutedAction[] = data.executedActions ?? [];
         if (actions.length > 0) {
           setRecentTools((prev) => [...actions, ...prev].slice(0, 8));
-          // Re-hydrate live store so paused/resumed agents or new tasks reflect immediately
+          // Re-hydrate live store so new agents, tasks, meetings and directives show immediately
           void refreshWorkspaceLive();
-        }
-        if (Array.isArray(data.suggestedFollowups) && data.suggestedFollowups.length > 0) {
-          setSuggestedFollowups(data.suggestedFollowups);
+          setCcRefresh((n) => n + 1);
         }
 
         const jarvisMsg: RichJarvisMessage = {
-          id: `j-${Date.now()}`,
+          id: data.messageId || `j-${Date.now()}`,
           sender: "jarvis",
           text: data.reply,
           spokenReply: data.spokenReply,
@@ -364,22 +476,42 @@ export default function JarvisPage() {
         };
         setMessages((prev) => [...prev, jarvisMsg]);
 
-        if (voiceState && voiceState.prefs.mode !== "off") {
-          await speakText(data.spokenReply || data.reply.slice(0, 200), true);
+        if (voiceState && voiceState.prefs.mode !== "off" && voiceState.prefs.autoSpeak !== false) {
+          await speakText(data.spokenReply || data.reply, true);
         } else {
           setCoreState("idle");
         }
       } catch (err) {
         setCoreState("idle");
         pushToast({
-          title: "Jarvis kernel error",
+          title: "Jarvis error",
           description: (err as Error).message,
           variant: "destructive",
         });
       }
     },
-    [getAudioCtx, refreshWorkspaceLive, pushToast, speakText, voiceState]
+    [getAudioCtx, refreshWorkspaceLive, pushToast, speakText, voiceState, pending]
   );
+
+  const clearConversation = async () => {
+    if (!window.confirm("Start a new conversation? Jarvis will forget this chat (company data, meetings and tasks stay).")) return;
+    const res = await fetch("/api/jarvis/history", { method: "DELETE" });
+    if (res.ok) {
+      setMessages([]);
+      pushToast({ title: "New conversation started", variant: "success" });
+    }
+  };
+
+  const saveListenLang = async (lang: string) => {
+    setSpeechLang(lang);
+    if (!voiceState) return;
+    const res = await fetch("/api/jarvis/voice", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prefs: { ...voiceState.prefs, listenLang: lang } }),
+    });
+    if (res.ok) setVoiceState((await res.json()) as VoiceEntitlementState);
+  };
 
   const stopListening = useCallback(() => {
     try {
@@ -443,6 +575,7 @@ export default function JarvisPage() {
               try {
                 const fd = new FormData();
                 fd.append("audio", blob, "command.webm");
+                fd.append("lang", speechLang);
                 const res = await fetch("/api/jarvis/transcribe", { method: "POST", body: fd });
                 const data = (await res.json()) as { transcript?: string; error?: string };
                 setInterimTranscript("");
@@ -577,8 +710,8 @@ export default function JarvisPage() {
 
   const toggleQuickVoiceMode = async () => {
     if (!voiceState) return;
-    const nextMode = voiceState.prefs.mode === "off" ? (voiceState.entitled ? "platform" : "byok") : "off";
-    const nextPrefs = { ...voiceState.prefs, mode: nextMode as "off" | "platform" | "byok" };
+    const nextMode = voiceState.prefs.mode === "off" ? (voiceState.entitled ? "platform" : "browser") : "off";
+    const nextPrefs = { ...voiceState.prefs, mode: nextMode as "off" | "browser" | "platform" | "byok", autoSpeak: true };
     const res = await fetch("/api/jarvis/voice", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -652,14 +785,16 @@ export default function JarvisPage() {
             {/* Speech Recognition Language */}
             <select
               value={speechLang}
-              onChange={(e) => setSpeechLang(e.target.value)}
-              aria-label="Voice Input Language"
+              onChange={(e) => void saveListenLang(e.target.value)}
+              aria-label="Language Jarvis listens in"
+              title="Language Jarvis listens in"
               className="h-8 rounded-lg border border-cyan-500/25 bg-[#0b1326] px-2.5 font-mono text-[11px] text-cyan-200 focus:border-cyan-400 focus:outline-none"
             >
-              <option value="en-US">Mic: English (US)</option>
-              <option value="en-GB">Mic: English (UK)</option>
-              <option value="en-PK">Mic: English (PK)</option>
-              <option value="ur-PK">Mic: Urdu (PK)</option>
+              {LISTEN_LANGUAGES.map((l) => (
+                <option key={l.lang} value={l.lang}>
+                  Mic: {l.label}
+                </option>
+              ))}
             </select>
 
             {/* Hands-Free Loop Toggle */}
@@ -690,7 +825,7 @@ export default function JarvisPage() {
               {voiceState?.prefs.mode && voiceState.prefs.mode !== "off" ? (
                 <>
                   <Volume2 className="h-3.5 w-3.5 text-cyan-300" />
-                  Voice: {voiceState.prefs.mode === "platform" ? "Neural" : voiceState.prefs.provider}
+                  Voice: {voiceState.prefs.mode === "platform" ? "Neural" : voiceState.prefs.mode === "browser" ? "Device" : voiceState.prefs.provider}
                 </>
               ) : (
                 <>
@@ -705,7 +840,7 @@ export default function JarvisPage() {
               onClick={() => setVoiceModalOpen(true)}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-cyan-500/25 bg-[#0b1326] px-2.5 font-mono text-[11px] text-cyan-200 hover:border-cyan-400/60 hover:bg-cyan-500/10 transition-colors"
             >
-              <Settings className="h-3.5 w-3.5" /> Voice Config
+              <Settings className="h-3.5 w-3.5" /> Voice &amp; Language
             </button>
 
             <Link
@@ -869,8 +1004,16 @@ export default function JarvisPage() {
               </div>
               <div className="flex items-center gap-2">
                 <span className="rounded-md border border-cyan-500/20 bg-cyan-500/10 px-2 py-0.5 font-mono text-[10px] text-cyan-300">
-                  TOOL-EXECUTION ENABLED
+                  CEO TOOLS ENABLED
                 </span>
+                <button
+                  type="button"
+                  onClick={() => void clearConversation()}
+                  className="rounded-md p-1 text-slate-400 hover:bg-cyan-500/10 hover:text-cyan-300"
+                  title="New conversation"
+                >
+                  <Eraser className="h-3.5 w-3.5" />
+                </button>
                 <button
                   type="button"
                   onClick={() => void refreshWorkspaceLive()}
@@ -883,13 +1026,38 @@ export default function JarvisPage() {
             </div>
 
             {/* Conversation Stream */}
-            <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
-              {messages.length === 0 && coreState !== "thinking" && (
+            <div
+              className={`relative flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 ${dragOver ? "ring-2 ring-inset ring-cyan-400/60" : ""}`}
+              onDragOver={(e) => {
+                if (e.dataTransfer.types.includes("Files")) {
+                  e.preventDefault();
+                  setDragOver(true);
+                }
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOver(false);
+                const files = Array.from(e.dataTransfer.files ?? []);
+                if (files.length) void uploadFiles(files);
+              }}
+            >
+              {dragOver && (
+                <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-cyan-500/10 font-mono text-xs text-cyan-100">
+                  Drop files to share with Jarvis
+                </div>
+              )}
+              {!historyLoaded && (
+                <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading your conversation…
+                </div>
+              )}
+              {historyLoaded && messages.length === 0 && coreState !== "thinking" && (
                 <div className="flex h-full flex-col items-center justify-center gap-2 py-16 text-center">
                   <Sparkles className="h-6 w-6 text-cyan-400/70" />
                   <p className="font-mono text-xs text-cyan-100">No messages yet.</p>
                   <p className="max-w-xs text-[11px] text-slate-400">
-                    Type a directive below, tap the core to speak, or pick an Executive Protocol. Jarvis answers from your live workspace data.
+                    Talk or type to your AI CEO. Share screenshots, PDFs or documents with the 📎 button, by pasting, or by dragging them here. Jarvis can audit agents, assign tasks, hold meetings and issue directives.
                   </p>
                 </div>
               )}
@@ -917,7 +1085,7 @@ export default function JarvisPage() {
                         {msg.sender === "jarvis" && (
                           <button
                             type="button"
-                            onClick={() => void speakText(msg.spokenReply || msg.text.slice(0, 200), false)}
+                            onClick={() => void speakText(msg.spokenReply || msg.text, false, true)}
                             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-cyan-300 hover:bg-cyan-500/15"
                             title="Replay Jarvis voice"
                           >
@@ -956,12 +1124,53 @@ export default function JarvisPage() {
                       </div>
                     )}
 
-                    <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-slate-100">
+                    {msg.attachments && msg.attachments.length > 0 && (
+                      <div className="flex flex-wrap gap-2">
+                        {msg.attachments.map((att) =>
+                          att.kind === "image" ? (
+                            <a key={att.id} href={`/api/jarvis/attachments/${att.id}`} target="_blank" rel="noreferrer" title={att.name}>
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img
+                                src={`/api/jarvis/attachments/${att.id}`}
+                                alt={att.name}
+                                className="h-24 max-w-[180px] rounded-lg border border-cyan-500/30 object-cover"
+                              />
+                            </a>
+                          ) : (
+                            <a
+                              key={att.id}
+                              href={`/api/jarvis/attachments/${att.id}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 font-mono text-[10px] text-cyan-100 hover:bg-cyan-500/20"
+                            >
+                              <FileText className="h-3.5 w-3.5" /> {att.name}
+                            </a>
+                          )
+                        )}
+                      </div>
+                    )}
+
+                    <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-slate-100" dir="auto">
                       {msg.text}
                     </p>
 
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                      {msg.actionLink ? (
+                      {msg.actionLink && msg.actionLink.href.startsWith("/app/jarvis?tab=") ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const t = msg.actionLink!.href.split("tab=")[1] ?? "meetings";
+                            window.history.replaceState(null, "", `/app/jarvis?tab=${t}`);
+                            setTabParam(null);
+                            setTimeout(() => setTabParam(t), 0);
+                            setCcRefresh((n) => n + 1);
+                          }}
+                          className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 hover:underline"
+                        >
+                          {msg.actionLink.label} <ArrowRight className="h-3 w-3" />
+                        </button>
+                      ) : msg.actionLink ? (
                         <Link
                           href={msg.actionLink.href}
                           className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 hover:underline"
@@ -987,7 +1196,7 @@ export default function JarvisPage() {
                 <div className="flex justify-start">
                   <div className="inline-flex items-center gap-2.5 rounded-2xl border border-amber-400/30 bg-amber-500/10 px-4 py-2.5 font-mono text-xs text-amber-200">
                     <Cpu className="h-4 w-4 animate-spin text-amber-400" />
-                    Processing directive...
+                    {pending.length === 0 ? "Jarvis is working on it (meetings and agent chats can take a minute)..." : "Processing..."}
                   </div>
                 </div>
               )}
@@ -1013,6 +1222,36 @@ export default function JarvisPage() {
                   >
                     STOP
                   </button>
+                </div>
+              )}
+
+              {/* Pending attachments */}
+              {pending.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {pending.map((p) => (
+                    <div
+                      key={p.localId}
+                      className={`relative flex items-center gap-2 rounded-lg border px-2 py-1.5 font-mono text-[10px] ${
+                        p.status === "error" ? "border-rose-400/40 bg-rose-500/10 text-rose-200" : "border-cyan-500/30 bg-[#0c1730] text-cyan-100"
+                      }`}
+                      title={p.error || p.name}
+                    >
+                      {p.previewUrl ? (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img src={p.previewUrl} alt={p.name} className="h-9 w-9 rounded object-cover" />
+                      ) : p.kind === "image" ? (
+                        <ImageIcon className="h-4 w-4" />
+                      ) : (
+                        <FileText className="h-4 w-4" />
+                      )}
+                      <span className="max-w-[140px] truncate">{p.name}</span>
+                      {p.status === "uploading" && <Loader2 className="h-3 w-3 animate-spin" />}
+                      {p.status === "error" && <XCircle className="h-3 w-3" />}
+                      <button type="button" onClick={() => removePending(p.localId)} className="rounded p-0.5 hover:bg-white/10" title="Remove">
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
                 </div>
               )}
 
@@ -1057,17 +1296,46 @@ export default function JarvisPage() {
                 </button>
 
                 <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept="image/png,image/jpeg,image/webp,image/gif,application/pdf,.docx,.txt,.md,.csv,.json,.log,.html,.css,.js,.ts,.tsx,.py,.sql,.yaml,.yml,.xml"
+                  className="hidden"
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files ?? []);
+                    e.target.value = "";
+                    if (files.length) void uploadFiles(files);
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  title="Share files, PDFs or screenshots with Jarvis"
+                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-cyan-500/30 bg-[#0c162d] text-cyan-300 hover:bg-cyan-500/15"
+                >
+                  <Paperclip className="h-5 w-5" />
+                </button>
+
+                <input
                   ref={inputRef}
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
-                  placeholder='Speak or type a directive, e.g. "Pause all stuck agents" or "Executive briefing"...'
+                  onPaste={(e) => {
+                    const files = Array.from(e.clipboardData?.files ?? []);
+                    if (files.length) {
+                      e.preventDefault();
+                      void uploadFiles(files);
+                    }
+                  }}
+                  dir="auto"
+                  placeholder='Talk to your CEO, e.g. "Audit my team" or "Ali ko homepage ka task do" (paste screenshots here)'
                   aria-label="Ask Jarvis CEO"
                   className="h-11 flex-1 rounded-xl border border-cyan-500/25 bg-[#0c162d] px-4 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400/40"
                 />
 
                 <Button
                   type="submit"
-                  disabled={coreState === "thinking" || !input.trim()}
+                  disabled={coreState === "thinking" || (!input.trim() && !pending.some((p) => p.status === "ready"))}
                   className="h-11 rounded-xl bg-cyan-500 px-4 font-mono text-xs font-bold text-slate-950 hover:bg-cyan-400 shadow-[0_0_20px_rgba(34,211,238,0.35)]"
                 >
                   <Send className="h-4 w-4" /> SEND
@@ -1223,6 +1491,8 @@ export default function JarvisPage() {
             )}
           </div>
         </div>
+
+        <JarvisCommandCenter initialTab={ccTab} refreshKey={ccRefresh} />
       </div>
 
       <JarvisVoiceSettingsModal

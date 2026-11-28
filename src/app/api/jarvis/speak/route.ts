@@ -5,13 +5,15 @@ import { synthesizeJarvisSpeech } from "@/lib/server/jarvis-voice";
 import { errorResponse } from "@/lib/server/http-errors";
 
 const speakSchema = z.object({
-  text: z.string().min(1).max(1000),
+  text: z.string().min(1).max(4000),
   overridePrefs: z
     .object({
-      mode: z.enum(["off", "platform", "byok"]).optional(),
+      mode: z.enum(["off", "browser", "platform", "byok"]).optional(),
       provider: z.enum(["elevenlabs", "deepgram", "cartesia", "openai"]).optional(),
       voiceId: z.string().optional(),
       speed: z.number().min(0.8).max(1.3).optional(),
+      urduVoiceId: z.string().optional(),
+      autoLanguage: z.boolean().optional(),
     })
     .optional(),
 });
@@ -33,6 +35,9 @@ export async function POST(request: Request) {
 
     if (result.kind === "off") {
       return NextResponse.json({ mode: "off" });
+    }
+    if (result.kind === "browser") {
+      return NextResponse.json({ mode: "browser", fallback: "browser_tts", text: result.text, lang: result.lang });
     }
 
     if (result.kind === "error") {

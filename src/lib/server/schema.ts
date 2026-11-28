@@ -70,10 +70,20 @@ export interface ProjectQualityGatesJson {
 }
 
 export interface JarvisVoicePrefsJson {
-  mode: "off" | "platform" | "byok";
+  /** off = text only, browser = free on-device speech, platform = built-in neural voice, byok = own TTS key. */
+  mode: "off" | "browser" | "platform" | "byok";
   provider: "elevenlabs" | "deepgram" | "cartesia" | "openai";
+  /** Voice used for English / Latin-script replies. */
   voiceId: string;
   speed: number;
+  /** Voice used when Jarvis replies in Urdu (Arabic script). */
+  urduVoiceId?: string;
+  /** Pick the voice from the reply's language (Urdu, Hindi, Arabic...) instead of always using voiceId. */
+  autoLanguage?: boolean;
+  /** BCP-47 language the microphone listens in (e.g. en-US, ur-PK). */
+  listenLang?: string;
+  /** Play replies aloud automatically. */
+  autoSpeak?: boolean;
 }
 
 export const workspaces = mysqlTable("workspaces", {
@@ -996,5 +1006,143 @@ export const agentSkills = mysqlTable(
     index("as_workspace_idx").on(t.workspaceId),
     index("as_workspace_agent_idx").on(t.workspaceId, t.agentId),
     uniqueIndex("as_agent_skill_uniq").on(t.agentId, t.skillId),
+  ]
+);
+
+/**
+ * JARVIS: per-user persistent conversation, attachments, CEO directives, agent meetings
+ * and agent-to-agent messages (Tenant-Scoped).
+ */
+export interface JarvisAttachmentRefJson {
+  id: string;
+  name: string;
+  mimeType: string;
+  kind: "image" | "pdf" | "text" | "document";
+  sizeBytes: number;
+}
+
+export interface JarvisActionJson {
+  tool: string;
+  label: string;
+  status: "success" | "blocked" | "info";
+  detail: string;
+}
+
+export const jarvisMessages = mysqlTable(
+  "jarvis_messages",
+  {
+    id: varchar("id", { length: 36 }).primaryKey(),
+    workspaceId: varchar("workspace_id", { length: 36 })
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    userId: varchar("user_id", { length: 36 }).notNull(),
+    role: mysqlEnum("role", ["user", "assistant"]).notNull(),
+    content: longtext("content").notNull(),
+    attachmentsJson: json("attachments_json").$type<JarvisAttachmentRefJson[]>().notNull(),
+    actionsJson: json("actions_json").$type<JarvisActionJson[]>().notNull(),
+    telemetryJson: json("telemetry_json").$type<Record<string, unknown> | null>(),
+    createdAt: timestamp("created_at", { fsp: 3 }).defaultNow().notNull(),
+  },
+  (t) => [index("jm_workspace_user_idx").on(t.workspaceId, t.userId, t.createdAt)]
+);
+
+export const jarvisAttachments = mysqlTable(
+  "jarvis_attachments",
+  {
+    id: varchar("id", { length: 36 }).primaryKey(),
+    workspaceId: varchar("workspace_id", { length: 36 })
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    userId: varchar("user_id", { length: 36 }).notNull(),
+    fileName: varchar("file_name", { length: 255 }).notNull(),
+    mimeType: varchar("mime_type", { length: 120 }).notNull(),
+    kind: mysqlEnum("kind", ["image", "pdf", "text", "document"]).notNull(),
+    sizeBytes: int("size_bytes").notNull(),
+    storagePath: varchar("storage_path", { length: 512 }).notNull(),
+    extractedText: longtext("extracted_text"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (t) => [index("ja_workspace_user_idx").on(t.workspaceId, t.userId)]
+);
+
+export const ceoDirectives = mysqlTable(
+  "ceo_directives",
+  {
+    id: varchar("id", { length: 36 }).primaryKey(),
+    workspaceId: varchar("workspace_id", { length: 36 })
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    scope: mysqlEnum("scope", ["company", "department", "agent"]).notNull(),
+    targetId: varchar("target_id", { length: 36 }),
+    text: text("text").notNull(),
+    active: boolean("active").notNull().default(true),
+    createdBy: varchar("created_by", { length: 160 }).notNull(),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+  },
+  (t) => [index("cd_workspace_idx").on(t.workspaceId, t.active)]
+);
+
+export interface MeetingTurnJson {
+  speakerKind: "jarvis" | "agent";
+  speakerId: string | null;
+  speakerName: string;
+  round: number;
+  content: string;
+  error?: boolean;
+}
+
+export interface MeetingActionItemJson {
+  title: string;
+  ownerAgentId: string | null;
+  ownerName: string | null;
+  taskId?: string | null;
+}
+
+export const agentMeetings = mysqlTable(
+  "agent_meetings",
+  {
+    id: varchar("id", { length: 36 }).primaryKey(),
+    workspaceId: varchar("workspace_id", { length: 36 })
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    title: varchar("title", { length: 200 }).notNull(),
+    agenda: text("agenda").notNull(),
+    participantIds: json("participant_ids").$type<string[]>().notNull(),
+    status: mysqlEnum("status", ["scheduled", "running", "completed", "failed", "cancelled"])
+      .notNull()
+      .default("scheduled"),
+    scheduledFor: timestamp("scheduled_for"),
+    transcriptJson: json("transcript_json").$type<MeetingTurnJson[]>().notNull(),
+    minutes: longtext("minutes"),
+    actionItemsJson: json("action_items_json").$type<MeetingActionItemJson[]>().notNull(),
+    createdBy: varchar("created_by", { length: 160 }).notNull(),
+    createdByUserId: varchar("created_by_user_id", { length: 36 }),
+    error: text("error"),
+    createdAt: timestamp("created_at").defaultNow().notNull(),
+    completedAt: timestamp("completed_at"),
+  },
+  (t) => [index("am_workspace_idx").on(t.workspaceId, t.status)]
+);
+
+export const agentMessages = mysqlTable(
+  "agent_messages",
+  {
+    id: varchar("id", { length: 36 }).primaryKey(),
+    workspaceId: varchar("workspace_id", { length: 36 })
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    threadId: varchar("thread_id", { length: 36 }).notNull(),
+    fromKind: mysqlEnum("from_kind", ["user", "jarvis", "agent"]).notNull(),
+    fromId: varchar("from_id", { length: 36 }),
+    fromName: varchar("from_name", { length: 160 }).notNull(),
+    toAgentId: varchar("to_agent_id", { length: 36 }),
+    toName: varchar("to_name", { length: 160 }),
+    content: longtext("content").notNull(),
+    meetingId: varchar("meeting_id", { length: 36 }),
+    createdAt: timestamp("created_at", { fsp: 3 }).defaultNow().notNull(),
+  },
+  (t) => [
+    index("amsg_workspace_idx").on(t.workspaceId, t.createdAt),
+    index("amsg_thread_idx").on(t.workspaceId, t.threadId),
   ]
 );

@@ -12,13 +12,17 @@ export type ModelId =
 
 export type AIProviderId = "anthropic" | "openai" | "google" | "elevenlabs" | "deepgram" | "cartesia";
 export type VoiceProviderId = "elevenlabs" | "deepgram" | "cartesia" | "openai";
-export type JarvisVoiceMode = "off" | "platform" | "byok";
+export type JarvisVoiceMode = "off" | "browser" | "platform" | "byok";
 
 export interface JarvisVoicePrefs {
   mode: JarvisVoiceMode;
   provider: VoiceProviderId;
   voiceId: string;
   speed: number;
+  urduVoiceId?: string;
+  autoLanguage?: boolean;
+  listenLang?: string;
+  autoSpeak?: boolean;
 }
 export type AIAuthMethod = "api_key" | "cli_oauth";
 export type CLISessionStatus = "connected" | "expiring_soon" | "disconnected";

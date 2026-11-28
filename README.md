@@ -83,3 +83,12 @@ pm2 startup
 docker build -t prompt-master:latest .
 docker run -d --name pm-web -p 3000:3000 --env-file .env prompt-master:latest
 ```
+
+## Jarvis AI CEO (per user)
+
+Each signed-in user has their own Jarvis conversation (stored in `jarvis_messages`), running on the workspace's connected AI provider (Claude/ChatGPT CLI subscription or API key).
+
+- **Company tools**: Jarvis audits agents and departments, assigns and starts tasks, holds or schedules agent meetings (minutes + action items -> tasks), issues standing directives that every agent's prompts include (chat, meetings and the coding pipeline), relays agent-to-agent messages, creates departments and hires agents. Every action is audit-logged.
+- **Files**: screenshots/images (sent as real vision input, including through the Claude and Codex CLIs), PDFs (`pdftotext`), Word `.docx` and text/code files. Stored in `JARVIS_FILES_DIR` (default `/var/lib/prompt-master/jarvis-files`).
+- **Voice**: Device voice (browser, free), Neural voice (Microsoft neural voices incl. Urdu, Hindi, Arabic via the Python `edge-tts` CLI at `EDGE_TTS_BIN`, default `/opt/pm-edge-tts/bin/edge-tts`; install with `python3 -m venv /opt/pm-edge-tts && /opt/pm-edge-tts/bin/pip install edge-tts`), or the workspace's own OpenAI/ElevenLabs/Deepgram/Cartesia key. The voice follows the reply's language automatically.
+- Scheduled meetings are run by `pm-worker` (checked every minute). Schema: `drizzle/0002_jarvis_ceo.sql`.

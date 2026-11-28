@@ -1,3 +1,4 @@
+import { directivesPromptForAgent } from "./jarvis-ceo";
 import { composeAgentSystemPrompt, executeModelCall, isAIGatewayError, type ModelCallResult } from "./ai-gateway";
 import { buildAgentConnectorManifest } from "./connectors";
 import { notifyTaskCompleted } from "./discord-notifier";
@@ -428,7 +429,8 @@ export async function executeThreeAgentPipeline(
                 .join("\n")}`
             : "";
 
-        const devSystem = `${composeAgentSystemPrompt(devAgent.promptConfig5Layer)}\n\nYou are the Developer Agent in an automated pipeline. You edit a real Git repository by emitting structured file edits.\n${DEVELOPER_OUTPUT_CONTRACT}`;
+        const devDirectives = await directivesPromptForAgent(input.workspaceId, devAgent).catch(() => "");
+        const devSystem = `${composeAgentSystemPrompt(devAgent.promptConfig5Layer)}${devDirectives}\n\nYou are the Developer Agent in an automated pipeline. You edit a real Git repository by emitting structured file edits.\n${DEVELOPER_OUTPUT_CONTRACT}`;
 
         for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
           // ============================================================
@@ -613,7 +615,7 @@ export async function executeThreeAgentPipeline(
             model: reviewerAgent.model,
             preferredAuth: reviewerAgent.credentialSource,
             maxTokens: 1500,
-            systemPrompt: `${composeAgentSystemPrompt(reviewerAgent.promptConfig5Layer)}\n\nYou are the Reviewer Agent. Judge whether the diff correctly and safely implements the task. Note that QA checks marked "skipped" were NOT run. Reply with:\n<verdict>approve</verdict> or <verdict>request_changes</verdict>\n<notes>Concise review notes: what the change does, any risks, and (if requesting changes) exactly what must be fixed.</notes>`,
+            systemPrompt: `${composeAgentSystemPrompt(reviewerAgent.promptConfig5Layer)}${await directivesPromptForAgent(input.workspaceId, reviewerAgent).catch(() => "")}\n\nYou are the Reviewer Agent. Judge whether the diff correctly and safely implements the task. Note that QA checks marked "skipped" were NOT run. Reply with:\n<verdict>approve</verdict> or <verdict>request_changes</verdict>\n<notes>Concise review notes: what the change does, any risks, and (if requesting changes) exactly what must be fixed.</notes>`,
             userMessage: [
               `Task: ${task.title}`,
               `Description:\n${task.description}`,

@@ -17,6 +17,7 @@ if (fs.existsSync(envPath)) {
 import { PipelineError, executeThreeAgentPipeline } from "../lib/server/pipeline";
 import { TASK_QUEUE_NAME, type TaskExecutionJobPayload, getRedisUrl } from "../lib/server/queue";
 import { withWorkspaceScope } from "../lib/server/tenant-db";
+import { runDueMeetings } from "../lib/server/jarvis-ceo";
 
 const concurrency = Math.max(1, Number(process.env.WORKER_CONCURRENCY || "2"));
 
@@ -106,7 +107,23 @@ async function startWorker() {
     }
   });
 
+  // Jarvis scheduled meetings: run any meeting whose time has come (checked every minute).
+  let meetingsBusy = false;
+  const meetingTimer = setInterval(() => {
+    if (meetingsBusy) return;
+    meetingsBusy = true;
+    runDueMeetings()
+      .then((n) => {
+        if (n > 0) console.log(`[pm-worker] Ran ${n} scheduled Jarvis meeting(s).`);
+      })
+      .catch((err) => console.error("[pm-worker] Scheduled meetings check failed:", (err as Error).message))
+      .finally(() => {
+        meetingsBusy = false;
+      });
+  }, 60_000);
+
   const shutdown = async (signal: string) => {
+    clearInterval(meetingTimer);
     console.log(`[pm-worker] Received ${signal}, shutting down gracefully...`);
     await worker.close();
     connection.disconnect();

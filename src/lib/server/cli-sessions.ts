@@ -252,8 +252,11 @@ export async function runWorkspaceCli(opts: {
   systemPrompt?: string;
   /** Model id passed to the Claude CLI (`--model`). Ignored by the other CLIs. */
   model?: string;
+  /** Images for the prompt. Claude gets them as stream-json image blocks, Codex via `-i <file>`. */
+  images?: { mediaType: string; base64: string }[];
 }): Promise<CliRunResult> {
   const { workspaceId, provider, meta, timeoutMs, systemPrompt, model } = opts;
+  const images = opts.images ?? [];
   const prompt =
     systemPrompt && provider !== "anthropic" ? `${systemPrompt}\n\n${opts.prompt}` : opts.prompt;
   if (meta.kind !== "workspace") {
@@ -275,6 +278,17 @@ export async function runWorkspaceCli(opts: {
   const scratch = await fsp.mkdtemp(path.join(os.tmpdir(), "pm-cli-"));
   const lastMessageFile = path.join(scratch, ".last-message.txt");
   const binary = CLI_BINARY[provider];
+  const imageFiles: string[] = [];
+  if (provider === "openai") {
+    for (const [i, img] of images.entries()) {
+      const ext = img.mediaType.split("/")[1]?.replace("jpeg", "jpg") || "png";
+      const f = path.join(scratch, `attachment-${i + 1}.${ext}`);
+      await fsp.writeFile(f, Buffer.from(img.base64, "base64"));
+      imageFiles.push(f);
+    }
+  }
+  // Claude: images need structured input, so switch to stream-json for that call.
+  const claudeStream = provider === "anthropic" && images.length > 0;
   const args =
     provider === "anthropic"
       ? [
@@ -287,9 +301,22 @@ export async function runWorkspaceCli(opts: {
           "--no-session-persistence",
           ...(systemPrompt ? ["--system-prompt", systemPrompt] : []),
           ...(model ? ["--model", model] : []),
+          ...(claudeStream ? ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"] : []),
         ]
       : provider === "openai"
-      ? ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral", "--color", "never", "-o", lastMessageFile, "-"]
+      ? [
+          "exec",
+          "--skip-git-repo-check",
+          "--sandbox",
+          "read-only",
+          "--ephemeral",
+          "--color",
+          "never",
+          "-o",
+          lastMessageFile,
+          ...imageFiles.flatMap((f) => ["-i", f]),
+          "-",
+        ]
       : ["-p", "Respond as instructed in the input above."];
 
   try {
@@ -325,6 +352,29 @@ export async function runWorkspaceCli(opts: {
         let text = stripAnsi(stdout)
           .replace(/^Loaded cached credentials\.?$/gm, "")
           .trim();
+        if (claudeStream) {
+          // stream-json: take the final "result" event.
+          let resultText = "";
+          let isError = false;
+          for (const line of stdout.split("\n")) {
+            const l = line.trim();
+            if (!l.startsWith("{")) continue;
+            try {
+              const ev = JSON.parse(l) as { type?: string; result?: string; is_error?: boolean };
+              if (ev.type === "result") {
+                resultText = String(ev.result ?? "");
+                isError = Boolean(ev.is_error);
+              }
+            } catch {
+              // ignore partial lines
+            }
+          }
+          if (isError) {
+            finish({ ok: false, error: `${binary} CLI error: ${redact(resultText).slice(0, 600)}` });
+            return;
+          }
+          text = resultText.trim();
+        }
         if (provider === "openai") {
           try {
             const last = fs.readFileSync(lastMessageFile, "utf8").trim();
@@ -341,7 +391,18 @@ export async function runWorkspaceCli(opts: {
         }
       });
       child.stdin?.on("error", () => {});
-      child.stdin?.write(prompt);
+      if (claudeStream) {
+        const content = [
+          ...images.map((img) => ({
+            type: "image",
+            source: { type: "base64", media_type: img.mediaType, data: img.base64 },
+          })),
+          { type: "text", text: prompt },
+        ];
+        child.stdin?.write(`${JSON.stringify({ type: "user", message: { role: "user", content } })}\n`);
+      } else {
+        child.stdin?.write(prompt);
+      }
       child.stdin?.end();
     });
     return result;

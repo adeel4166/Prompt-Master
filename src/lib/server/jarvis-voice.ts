@@ -1,23 +1,88 @@
-import { EdgeTTS } from "edge-tts-universal";
+import { spawn } from "child_process";
+import fs from "fs";
+import fsp from "fs/promises";
+import os from "os";
+import path from "path";
 import { decryptSecret } from "./crypto";
 import { getPlatformPlansRows } from "./super-admin";
 import { withWorkspaceScope } from "./tenant-db";
 import type { JarvisVoicePrefsJson } from "./schema";
 import type { VoiceProviderId } from "@/lib/types";
+import {
+  DEFAULT_ENGLISH_VOICE,
+  DEFAULT_URDU_VOICE,
+  cleanTextForSpeech,
+  findVoice,
+  pickVoiceForText,
+} from "@/lib/voice-catalog";
 
 export const DEFAULT_VOICE_PREFS: JarvisVoicePrefsJson = {
-  mode: "off",
+  mode: "browser",
   provider: "openai",
-  voiceId: "en-US-GuyNeural",
+  voiceId: DEFAULT_ENGLISH_VOICE,
+  urduVoiceId: DEFAULT_URDU_VOICE,
+  autoLanguage: true,
+  listenLang: "en-US",
+  autoSpeak: true,
   speed: 1.0,
 };
 
-export const VOICE_PERSONAS = [
-  { id: "en-US-GuyNeural", label: "Jarvis Executive (Male · US)", openaiVoice: "onyx", elevenVoice: "pNInz6obpgDQGcFmaJgB", deepgramModel: "aura-orion-en" },
-  { id: "en-GB-RyanNeural", label: "Jarvis British (Male · UK)", openaiVoice: "echo", elevenVoice: "TxGEqnHWrfWFTfGW9XjX", deepgramModel: "aura-helios-en" },
-  { id: "en-US-AriaNeural", label: "Athena Executive (Female · US)", openaiVoice: "nova", elevenVoice: "EXAVITQu4vr4xnSDxMaL", deepgramModel: "aura-asteria-en" },
-  { id: "en-GB-SoniaNeural", label: "Clara Strategic (Female · UK)", openaiVoice: "shimmer", elevenVoice: "21m00Tcm4TlvDq8ikWAM", deepgramModel: "aura-luna-en" },
-] as const;
+/** Python edge-tts CLI (the maintained implementation; the old JS client hangs against the current service). */
+const EDGE_TTS_BIN = process.env.EDGE_TTS_BIN || "/opt/pm-edge-tts/bin/edge-tts";
+
+export function isPlatformVoiceInstalled(): boolean {
+  try {
+    fs.accessSync(EDGE_TTS_BIN, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The neural voice service occasionally drops a request ("No audio was received"); retry once. */
+async function edgeTtsSynthesize(text: string, voice: string, speed: number): Promise<Buffer> {
+  try {
+    return await edgeTtsOnce(text, voice, speed);
+  } catch {
+    await new Promise((r) => setTimeout(r, 400));
+    return await edgeTtsOnce(text, voice, speed);
+  }
+}
+
+async function edgeTtsOnce(text: string, voice: string, speed: number): Promise<Buffer> {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "pm-tts-"));
+  const textFile = path.join(dir, "in.txt");
+  const outFile = path.join(dir, "out.mp3");
+  try {
+    await fsp.writeFile(textFile, text, "utf8");
+    const ratePct = Math.round((speed - 1) * 100);
+    const rate = `${ratePct >= 0 ? "+" : ""}${ratePct}%`;
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(EDGE_TTS_BIN, ["--voice", voice, `--rate=${rate}`, "-f", textFile, "--write-media", outFile], {
+        stdio: ["ignore", "ignore", "pipe"],
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: os.tmpdir(), LANG: "C.UTF-8" } as unknown as NodeJS.ProcessEnv,
+      });
+      let stderr = "";
+      child.stderr?.on("data", (d: Buffer) => (stderr += d.toString("utf8")));
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error("timed out after 45s"));
+      }, 45_000);
+      child.on("error", (e) => {
+        clearTimeout(timer);
+        reject(e);
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        if (code === 0) resolve();
+        else reject(new Error(`exit ${code}: ${stderr.trim().split("\n").pop()?.slice(0, 200) ?? ""}`));
+      });
+    });
+    return await fsp.readFile(outFile);
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
 
 export interface WorkspaceVoiceEntitlement {
   plan: "Free" | "Pro" | "Team";
@@ -65,10 +130,14 @@ export async function resolveWorkspaceVoiceEntitlement(
   // 0 = no character cap configured for this plan.
   const charLimit = planLimit;
   const charsUsed = ws.builtInVoiceCharsUsed ?? 0;
+  const stored = ws.jarvisVoicePrefs;
   const prefs: JarvisVoicePrefsJson = {
     ...DEFAULT_VOICE_PREFS,
-    ...(ws.jarvisVoicePrefs ?? {}),
+    // Built-in neural voice is the default when the plan (or an admin) includes it.
+    mode: entitled && isPlatformVoiceInstalled() ? "platform" : "browser",
+    ...(stored ?? {}),
   };
+  if (!findVoice(prefs.voiceId)) prefs.voiceId = DEFAULT_ENGLISH_VOICE;
 
   const voiceProviderIds: VoiceProviderId[] = ["elevenlabs", "deepgram", "cartesia", "openai"];
   const byokKeys = {} as Record<VoiceProviderId, { connected: boolean; maskedPreview: string | null }>;
@@ -94,6 +163,7 @@ export async function resolveWorkspaceVoiceEntitlement(
 
 export type SynthesizeResult =
   | { kind: "off" }
+  | { kind: "browser"; text: string; lang: string }
   | { kind: "audio"; buffer: Buffer; contentType: string; provider: string }
   | { kind: "error"; status: number; reason: string };
 
@@ -102,7 +172,7 @@ export async function synthesizeJarvisSpeech(
   rawText: string,
   overridePrefs?: Partial<JarvisVoicePrefsJson>
 ): Promise<SynthesizeResult> {
-  const text = rawText.replace(/[`*_#>-]/g, " ").replace(/\s+/g, " ").trim().slice(0, 500);
+  const text = cleanTextForSpeech(rawText).slice(0, 1500);
   if (!text) return { kind: "off" };
 
   const ent = await resolveWorkspaceVoiceEntitlement(workspaceId);
@@ -111,8 +181,12 @@ export async function synthesizeJarvisSpeech(
   if (prefs.mode === "off") {
     return { kind: "off" };
   }
+  if (prefs.mode === "browser") {
+    // Spoken on the user's device by the browser; nothing to synthesize on the server.
+    return { kind: "browser", text, lang: pickVoiceForText(text, prefs).lang };
+  }
 
-  const persona = VOICE_PERSONAS.find((v) => v.id === prefs.voiceId) ?? VOICE_PERSONAS[0];
+  const persona = pickVoiceForText(text, prefs);
   const tenant = withWorkspaceScope(workspaceId);
 
   // MODE 1: Built-in Platform Voice (Microsoft Edge Neural TTS)
@@ -133,14 +207,9 @@ export async function synthesizeJarvisSpeech(
     }
 
     try {
-      const ratePct = Math.round((prefs.speed - 1) * 100);
-      const rateStr = `${ratePct >= 0 ? "+" : ""}${ratePct}%`;
-      const tts = new EdgeTTS(text, persona.id, { rate: rateStr });
-      const result = await tts.synthesize();
-      const buffer = Buffer.from(await result.audio.arrayBuffer());
-
+      const buffer = await edgeTtsSynthesize(text, persona.id, prefs.speed);
       if (buffer.length < 100) {
-        return { kind: "error", status: 502, reason: "Edge TTS returned an empty audio buffer." };
+        return { kind: "error", status: 502, reason: "Built-in voice returned empty audio." };
       }
 
       await tenant.workspace.update({
@@ -155,7 +224,7 @@ export async function synthesizeJarvisSpeech(
 
       return { kind: "audio", buffer, contentType: "audio/mpeg", provider: "platform_edge_tts" };
     } catch (err) {
-      return { kind: "error", status: 502, reason: `Edge TTS failed: ${(err as Error).message.slice(0, 200)}` };
+      return { kind: "error", status: 502, reason: `Built-in voice failed: ${(err as Error).message.slice(0, 200)}` };
     }
   }
 
@@ -196,10 +265,13 @@ export async function synthesizeJarvisSpeech(
           "Content-Type": "application/json",
           Accept: "audio/mpeg",
         },
-        body: JSON.stringify({ text, model_id: "eleven_turbo_v2_5" }),
+        body: JSON.stringify({ text, model_id: persona.lang.startsWith("en") ? "eleven_turbo_v2_5" : "eleven_multilingual_v2" }),
         signal,
       });
     } else if (prefs.provider === "deepgram") {
+      if (!persona.deepgramModel) {
+        return { kind: "error", status: 400, reason: `Deepgram Aura has no ${persona.language} voice. Use the built-in voice or OpenAI/ElevenLabs for this language.` };
+      }
       audioRes = await fetch(`https://api.deepgram.com/v1/speak?model=${persona.deepgramModel}&encoding=mp3`, {
         method: "POST",
         headers: { Authorization: `Token ${apiKey}`, "Content-Type": "application/json" },
@@ -216,7 +288,7 @@ export async function synthesizeJarvisSpeech(
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          model_id: "sonic-english",
+          model_id: persona.lang.startsWith("en") ? "sonic-english" : "sonic-multilingual",
           transcript: text,
           voice: { mode: "id", id: "a0e99841-438c-4a64-b679-ae501e7d6091" },
           output_format: { container: "mp3", bit_rate: 128000, sample_rate: 44100 },

@@ -18,6 +18,9 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Missing audio file" }, { status: 400 });
     }
 
+    const langRaw = String(formData.get("lang") ?? "en-US");
+    const lang = /^[a-z]{2,3}(-[A-Z]{2})?$/.test(langRaw) ? langRaw : "en-US";
+    const lang2 = lang.split("-")[0];
     const tenant = withWorkspaceScope(session.workspaceId);
     const providers = await tenant.providers.list();
 
@@ -27,11 +30,14 @@ export async function POST(request: Request) {
     const dg = providers.find(
       (p) => p.provider === "deepgram" && p.authMethod === "api_key" && p.encryptedSecret && p.cliSessionStatus !== "disconnected"
     );
-    if (dg?.encryptedSecret) {
+    const whisperAvailable = providers.some(
+      (p) => p.provider === "openai" && p.authMethod === "api_key" && p.encryptedSecret && p.cliSessionStatus !== "disconnected"
+    );
+    if (dg?.encryptedSecret && !(lang2 !== "en" && whisperAvailable)) {
       try {
         const apiKey = decryptSecret(dg.encryptedSecret, session.workspaceId);
         const buf = Buffer.from(await file.arrayBuffer());
-        const res = await fetch("https://api.deepgram.com/v1/listen?model=nova-2&smart_format=true", {
+        const res = await fetch(`https://api.deepgram.com/v1/listen?model=nova-2&smart_format=true&${lang2 === "en" ? "language=en" : "detect_language=true"}`, {
           method: "POST",
           headers: {
             Authorization: `Token ${apiKey}`,
@@ -63,6 +69,7 @@ export async function POST(request: Request) {
         const outForm = new FormData();
         outForm.append("file", file, "jarvis-command.webm");
         outForm.append("model", "whisper-1");
+        outForm.append("language", lang2);
         const res = await fetch("https://api.openai.com/v1/audio/transcriptions", {
           method: "POST",
           headers: { Authorization: `Bearer ${apiKey}` },

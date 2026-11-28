@@ -10,10 +10,14 @@ import { errorResponse } from "@/lib/server/http-errors";
 const saveVoiceSchema = z.object({
   prefs: z
     .object({
-      mode: z.enum(["off", "platform", "byok"]),
+      mode: z.enum(["off", "browser", "platform", "byok"]),
       provider: z.enum(["elevenlabs", "deepgram", "cartesia", "openai"]),
-      voiceId: z.string().min(1),
+      voiceId: z.string().min(1).max(80),
       speed: z.number().min(0.8).max(1.3),
+      urduVoiceId: z.string().min(1).max(80).optional(),
+      autoLanguage: z.boolean().optional(),
+      listenLang: z.string().min(2).max(16).optional(),
+      autoSpeak: z.boolean().optional(),
     })
     .optional(),
   saveByokKey: z

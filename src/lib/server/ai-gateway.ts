@@ -25,6 +25,14 @@ export interface ModelCallInput {
   cliTimeoutMs?: number;
   /** Skip appending the agent's progressive skill index to the system prompt. */
   skipSkillIndex?: boolean;
+  /** Images attached to the new user message (screenshots, photos). Sent as real vision input. */
+  images?: ModelImageInput[];
+}
+
+export interface ModelImageInput {
+  /** image/png, image/jpeg, image/webp or image/gif */
+  mediaType: string;
+  base64: string;
 }
 
 export interface ModelCallResult {
@@ -209,6 +217,7 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
   const safeHistory = normalizeHistory(input.history).map((t) => ({ role: t.role, content: redactSecrets(t.content) }));
   const maxTokens = Math.max(64, input.maxTokens ?? 1024);
   const apiModel = resolveApiModelId(input.model);
+  const images = (input.images ?? []).slice(0, 8);
 
   let responseText = "";
   let inputTokens = 0;
@@ -239,11 +248,24 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
     try {
       if (provider === "anthropic") {
         const client = new Anthropic({ apiKey: decryptedKey });
+        const userContent: Anthropic.MessageParam["content"] = images.length
+          ? [
+              ...images.map((img) => ({
+                type: "image" as const,
+                source: {
+                  type: "base64" as const,
+                  media_type: img.mediaType as "image/png" | "image/jpeg" | "image/webp" | "image/gif",
+                  data: img.base64,
+                },
+              })),
+              { type: "text" as const, text: safeUser },
+            ]
+          : safeUser;
         const msg = await client.messages.create({
           model: apiModel,
           max_tokens: maxTokens,
           system: safeSystem,
-          messages: [...safeHistory, { role: "user", content: safeUser }],
+          messages: [...safeHistory, { role: "user", content: userContent }],
         });
         responseText = msg.content
           .filter((b) => b.type === "text")
@@ -260,7 +282,18 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
           messages: [
             { role: "system", content: safeSystem },
             ...safeHistory,
-            { role: "user", content: safeUser },
+            images.length
+              ? {
+                  role: "user" as const,
+                  content: [
+                    { type: "text" as const, text: safeUser },
+                    ...images.map((img) => ({
+                      type: "image_url" as const,
+                      image_url: { url: `data:${img.mediaType};base64,${img.base64}` },
+                    })),
+                  ],
+                }
+              : { role: "user" as const, content: safeUser },
           ],
         });
         responseText = res.choices[0]?.message?.content ?? "";
@@ -273,7 +306,13 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
           model: apiModel,
           contents: [
             ...safeHistory.map((t) => ({ role: t.role === "assistant" ? "model" : "user", parts: [{ text: t.content }] })),
-            { role: "user", parts: [{ text: safeUser }] },
+            {
+              role: "user",
+              parts: [
+                ...images.map((img) => ({ inlineData: { mimeType: img.mediaType, data: img.base64 } })),
+                { text: safeUser },
+              ],
+            },
           ],
           config: { systemInstruction: safeSystem, maxOutputTokens: maxTokens },
         });
@@ -330,6 +369,7 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
             prompt: transcript,
             systemPrompt: safeSystem,
             model: provider === "anthropic" && apiModel.startsWith("claude-") ? apiModel : undefined,
+            images,
             timeoutMs: input.cliTimeoutMs ?? 120_000,
           })
         : ({ ok: false, error: `${provider} has no CLI runtime.` } as const);

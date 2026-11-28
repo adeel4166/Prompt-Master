@@ -14,6 +14,7 @@ import {
 import { Badge, Button, Input, Progress, Select } from "@/components/ui/primitives";
 import { Dialog } from "@/components/ui/dialog";
 import type { JarvisVoiceMode, JarvisVoicePrefs, VoiceProviderId } from "@/lib/types";
+import { DEFAULT_URDU_VOICE, JARVIS_VOICES, LISTEN_LANGUAGES, cleanTextForSpeech, pickVoiceForText } from "@/lib/voice-catalog";
 
 export interface VoiceEntitlementState {
   plan: "Free" | "Pro" | "Team";
@@ -72,12 +73,34 @@ const PROVIDER_GUIDES: Record<
   },
 };
 
-const PERSONAS = [
-  { id: "en-US-GuyNeural", label: "Jarvis Executive (Male · US)" },
-  { id: "en-GB-RyanNeural", label: "Jarvis British (Male · UK)" },
-  { id: "en-US-AriaNeural", label: "Athena Executive (Female · US)" },
-  { id: "en-GB-SoniaNeural", label: "Clara Strategic (Female · UK)" },
-];
+const VOICE_GROUPS = Array.from(new Set(JARVIS_VOICES.map((v) => v.language)));
+
+/** Speaks with the browser's own voices (free, on-device), choosing a voice for the language. */
+function speakInBrowser(text: string, lang: string, rate: number): Promise<boolean> {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) return Promise.resolve(false);
+  const synth = window.speechSynthesis;
+  synth.cancel();
+  const voices = synth.getVoices();
+  const base = lang.split("-")[0];
+  const voice =
+    voices.find((v) => v.lang.replace("_", "-") === lang) ?? voices.find((v) => v.lang.toLowerCase().startsWith(base)) ?? null;
+  // Long replies are spoken sentence by sentence: some browsers cut utterances off after ~15s.
+  const chunks = text.match(/[^.!?۔؟\n]+[.!?۔؟]?/g)?.map((c) => c.trim()).filter(Boolean) ?? [text];
+  return new Promise((resolve) => {
+    let i = 0;
+    const next = () => {
+      if (i >= chunks.length) return resolve(true);
+      const u = new SpeechSynthesisUtterance(chunks[i++]);
+      u.lang = voice?.lang ?? lang;
+      if (voice) u.voice = voice;
+      u.rate = rate;
+      u.onend = next;
+      u.onerror = () => resolve(i > 1);
+      synth.speak(u);
+    };
+    next();
+  });
+}
 
 let activeJarvisAudio: HTMLAudioElement | null = null;
 let jarvisAudioListener: ((el: HTMLAudioElement) => void) | null = null;
@@ -151,18 +174,23 @@ export async function playJarvisSpeech(
     fallback?: string;
     text?: string;
     reason?: string;
+    lang?: string;
   };
   if (data.mode === "off") return { played: false };
 
-  if (data.fallback === "browser_tts" && typeof window !== "undefined" && "speechSynthesis" in window) {
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(data.text || text);
-    utter.rate = overridePrefs?.speed ?? 1.0;
-    return await new Promise((resolve) => {
-      utter.onend = () => resolve({ played: true, provider: "browser_tts", note: data.reason });
-      utter.onerror = () => resolve({ played: false, provider: "browser_tts", note: data.reason });
-      window.speechSynthesis.speak(utter);
-    });
+  if (data.fallback === "browser_tts") {
+    const played = await speakInBrowser(data.text || cleanTextForSpeech(text), data.lang || "en-US", overridePrefs?.speed ?? 1.0);
+    return { played, provider: "browser_tts", note: played ? undefined : "This browser has no built-in voice for that language." };
+  }
+
+  // Server voice failed (quota, provider error): fall back to the device voice so Jarvis still speaks.
+  if (!res.ok && data.reason) {
+    const clean = cleanTextForSpeech(text);
+    const lang = overridePrefs?.voiceId
+      ? pickVoiceForText(clean, { voiceId: overridePrefs.voiceId, urduVoiceId: overridePrefs.urduVoiceId, autoLanguage: overridePrefs.autoLanguage }).lang
+      : "en-US";
+    const played = await speakInBrowser(clean, lang, overridePrefs?.speed ?? 1.0);
+    return { played, provider: "browser_tts", note: `${data.reason}${played ? " (used your device voice instead)" : ""}` };
   }
 
   return { played: false, note: data.reason };
@@ -183,6 +211,10 @@ export function JarvisVoiceSettingsModal({
   const [provider, setProvider] = useState<VoiceProviderId>(entitlement?.prefs.provider ?? "openai");
   const [voiceId, setVoiceId] = useState(entitlement?.prefs.voiceId ?? "en-US-GuyNeural");
   const [speed, setSpeed] = useState(entitlement?.prefs.speed ?? 1.0);
+  const [urduVoiceId, setUrduVoiceId] = useState(entitlement?.prefs.urduVoiceId ?? DEFAULT_URDU_VOICE);
+  const [autoLanguage, setAutoLanguage] = useState(entitlement?.prefs.autoLanguage ?? true);
+  const [autoSpeak, setAutoSpeak] = useState(entitlement?.prefs.autoSpeak ?? true);
+  const [listenLang, setListenLang] = useState(entitlement?.prefs.listenLang ?? "en-US");
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [guideOpen, setGuideOpen] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -195,6 +227,10 @@ export function JarvisVoiceSettingsModal({
       setProvider(entitlement.prefs.provider);
       setVoiceId(entitlement.prefs.voiceId);
       setSpeed(entitlement.prefs.speed);
+      setUrduVoiceId(entitlement.prefs.urduVoiceId ?? DEFAULT_URDU_VOICE);
+      setAutoLanguage(entitlement.prefs.autoLanguage ?? true);
+      setAutoSpeak(entitlement.prefs.autoSpeak ?? true);
+      setListenLang(entitlement.prefs.listenLang ?? "en-US");
     }
   }, [entitlement, open]);
 
@@ -209,7 +245,7 @@ export function JarvisVoiceSettingsModal({
     setSaving(true);
     setStatusMsg("");
     const body: Record<string, unknown> = {
-      prefs: { mode, provider, voiceId, speed },
+      prefs: { mode, provider, voiceId, speed, urduVoiceId, autoLanguage, autoSpeak, listenLang },
     };
     if (includeKey && apiKeyDraft.trim().length >= 8) {
       body.saveByokKey = { provider, apiKey: apiKeyDraft.trim() };
@@ -220,6 +256,11 @@ export function JarvisVoiceSettingsModal({
       body: JSON.stringify(body),
     });
     setSaving(false);
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      setStatusMsg(err.error || `Could not save (HTTP ${res.status}).`);
+      return;
+    }
     if (res.ok) {
       const next = (await res.json()) as VoiceEntitlementState;
       onUpdated(next);
@@ -231,13 +272,18 @@ export function JarvisVoiceSettingsModal({
   const handleTestVoice = async () => {
     setTesting(true);
     setStatusMsg("");
+    const testPrefs = { mode: mode === "off" ? ("browser" as const) : mode, provider, voiceId, speed, urduVoiceId, autoLanguage };
+    const mainIsUrdu = JARVIS_VOICES.find((v) => v.id === voiceId)?.lang.startsWith("ur") ?? false;
     const res = await playJarvisSpeech(
-      "Hello. This is Jarvis, your executive AI chief of staff. All systems are online.",
-      { mode: mode === "off" ? "platform" : mode, provider, voiceId, speed }
+      mainIsUrdu ? "السلام علیکم، میں جاروس ہوں۔ کمپنی کے تمام نظام کام کر رہے ہیں۔" : "Hello. This is Jarvis, your AI CEO. All systems are online.",
+      testPrefs
     );
+    if (autoLanguage && !mainIsUrdu && res.played) {
+      await playJarvisSpeech("السلام علیکم، میں جاروس ہوں۔", testPrefs);
+    }
     setTesting(false);
-    if (res.note) setStatusMsg(`Fallback active: ${res.note}`);
-    else if (res.played) setStatusMsg(`Playing test phrase via ${res.provider}.`);
+    if (res.note) setStatusMsg(res.note);
+    else if (res.played) setStatusMsg(`Played test phrase via ${res.provider === "platform_edge_tts" ? "the neural voice" : res.provider === "browser_tts" ? "your device voice" : res.provider}.`);
   };
 
   return (
@@ -245,16 +291,17 @@ export function JarvisVoiceSettingsModal({
       open={open}
       onClose={onClose}
       title="Jarvis Voice & Speech Settings"
-      description="Choose Text-Only mode, Built-in Platform Voice (Edge Neural TTS), or Bring Your Own Key (BYOK)."
+      description="How Jarvis speaks and listens: language, voice, and which voice engine to use."
     >
       <div className="space-y-4 text-xs">
         {/* 1. Mode Selector */}
-        <div className="grid grid-cols-3 gap-2">
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
           {(
             [
               { id: "off", label: "Text Only", icon: VolumeX },
-              { id: "platform", label: "Built-in Voice", icon: Sparkles },
-              { id: "byok", label: "BYOK Key", icon: KeyRound },
+              { id: "browser", label: "Device Voice (free)", icon: Volume2 },
+              { id: "platform", label: "Neural Voice", icon: Sparkles },
+              { id: "byok", label: "Own TTS Key", icon: KeyRound },
             ] as const
           ).map((opt) => {
             const Icon = opt.icon;
@@ -275,11 +322,17 @@ export function JarvisVoiceSettingsModal({
           })}
         </div>
 
+        {mode === "browser" && (
+          <p className="rounded-xl border border-border bg-muted/30 p-3 text-[11px] text-muted-foreground">
+            Uses the voices built into your phone or computer. Free and instant, but quality and Urdu support depend on the device (Chrome on Android and Edge on Windows usually include Urdu; many iPhones do not). For a consistent Urdu voice choose Neural Voice.
+          </p>
+        )}
+
         {/* 2. Built-in Platform Voice Details */}
         {mode === "platform" && entitlement && (
           <div className="rounded-xl border border-border bg-muted/30 p-3.5 space-y-2.5">
             <div className="flex items-center justify-between">
-              <span className="font-semibold">Built-in Platform Voice (Edge Neural TTS)</span>
+              <span className="font-semibold">Neural Voice (Microsoft neural voices, incl. Urdu)</span>
               <Badge variant={entitlement.entitled ? "green" : "yellow"}>
                 {entitlement.entitlementSource === "admin_enabled"
                   ? "Enabled by Admin"
@@ -293,7 +346,7 @@ export function JarvisVoiceSettingsModal({
                 <div className="flex justify-between text-[11px] text-muted-foreground">
                   <span>Monthly Character Allowance</span>
                   <span className="font-mono font-semibold text-foreground">
-                    {entitlement.charsUsed.toLocaleString()} / {entitlement.charLimit.toLocaleString()} chars
+                    {entitlement.charsUsed.toLocaleString()} / {entitlement.charLimit > 0 ? entitlement.charLimit.toLocaleString() : "unlimited"} chars
                   </span>
                 </div>
                 <Progress value={charPct} className="h-1.5" />
@@ -395,34 +448,75 @@ export function JarvisVoiceSettingsModal({
           </div>
         )}
 
-        {/* 4. Persona & Speed */}
-        {mode !== "off" && (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        {/* 4. Language, voices & speed */}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="space-y-1">
+            <label className="font-medium">Jarvis listens in</label>
+            <Select value={listenLang} onChange={(e) => setListenLang(e.target.value)} className="w-full">
+              {LISTEN_LANGUAGES.map((l) => (
+                <option key={l.lang} value={l.lang}>
+                  {l.label}
+                </option>
+              ))}
+            </Select>
+            <p className="text-[10px] text-muted-foreground">Jarvis replies in the language you speak or type.</p>
+          </div>
+          {mode !== "off" && (
             <div className="space-y-1">
-              <label className="font-medium">Executive Voice Persona</label>
+              <label className="font-medium">Main voice</label>
               <Select value={voiceId} onChange={(e) => setVoiceId(e.target.value)} className="w-full">
-                {PERSONAS.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label}
+                {VOICE_GROUPS.map((g) => (
+                  <optgroup key={g} label={g}>
+                    {JARVIS_VOICES.filter((v) => v.language === g).map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.label} · {v.gender}
+                      </option>
+                    ))}
+                  </optgroup>
+                ))}
+              </Select>
+            </div>
+          )}
+          {mode !== "off" && (
+            <div className="space-y-1">
+              <label className="font-medium">Urdu voice</label>
+              <Select value={urduVoiceId} onChange={(e) => setUrduVoiceId(e.target.value)} className="w-full" disabled={!autoLanguage}>
+                {JARVIS_VOICES.filter((v) => v.lang.startsWith("ur")).map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.label} · {v.gender}
                   </option>
                 ))}
               </Select>
             </div>
+          )}
+          {mode !== "off" && (
             <div className="space-y-1">
               <div className="flex justify-between">
-                <label className="font-medium">Speech Speed</label>
+                <label className="font-medium">Speech speed</label>
                 <span className="font-mono font-semibold">{speed.toFixed(2)}x</span>
               </div>
               <input
                 type="range"
-                min={0.9}
-                max={1.2}
+                min={0.8}
+                max={1.3}
                 step={0.05}
                 value={speed}
                 onChange={(e) => setSpeed(Number(e.target.value))}
                 className="w-full accent-primary mt-2"
               />
             </div>
+          )}
+        </div>
+        {mode !== "off" && (
+          <div className="space-y-1.5 rounded-xl border border-border bg-muted/20 p-3">
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={autoLanguage} onChange={(e) => setAutoLanguage(e.target.checked)} />
+              <span>Switch voice automatically to the reply&apos;s language (Urdu, Hindi, Arabic…)</span>
+            </label>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={autoSpeak} onChange={(e) => setAutoSpeak(e.target.checked)} />
+              <span>Read every reply aloud automatically</span>
+            </label>
           </div>
         )}
 
