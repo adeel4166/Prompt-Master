@@ -381,7 +381,7 @@ async function runTool(ctx: ToolCtx, name: ToolName, rawArgs: unknown): Promise<
         ok: r.ok,
         result: `${r.agentName} replied: ${r.reply}`,
         action: { tool: name, label: `Messaged ${r.agentName}`, status: r.ok ? "success" : "blocked", detail: short(r.reply, 140) },
-        link: { label: "Open agent comms", href: "/app/jarvis?tab=comms" },
+        link: { label: "Open agent comms", href: "/app/jarvis/comms" },
       };
     }
     case "agents_talk": {
@@ -398,7 +398,7 @@ async function runTool(ctx: ToolCtx, name: ToolName, rawArgs: unknown): Promise<
         ok: r.ok,
         result: `${from.name} asked ${r.agentName}: "${str("message")}". ${r.agentName} replied: ${r.reply}`,
         action: { tool: name, label: `${from.name} → ${r.agentName}`, status: r.ok ? "success" : "blocked", detail: short(r.reply, 140) },
-        link: { label: "Open agent comms", href: "/app/jarvis?tab=comms" },
+        link: { label: "Open agent comms", href: "/app/jarvis/comms" },
       };
     }
     case "hold_meeting": {
@@ -422,7 +422,7 @@ async function runTool(ctx: ToolCtx, name: ToolName, rawArgs: unknown): Promise<
           `Meeting ${m.id} scheduled for ${m.scheduledFor.toISOString()} with ${m.participantIds.length} agent(s). It runs automatically; minutes appear in Jarvis → Meetings.`,
           "Scheduled meeting",
           `${str("title")} · ${m.scheduledFor.toISOString()}`,
-          { label: "Open meetings", href: "/app/jarvis?tab=meetings" }
+          { label: "Open meetings", href: "/app/jarvis/meetings" }
         );
       }
       const r = await runMeeting(ctx.workspaceId, m.id, {
@@ -437,7 +437,7 @@ async function runTool(ctx: ToolCtx, name: ToolName, rawArgs: unknown): Promise<
         `Meeting ${m.id} completed.\nMinutes:\n${r.minutes}\nAction items:\n${items || "none"}`,
         "Held meeting",
         `${str("title")} · ${r.actionItems.length} action item(s)`,
-        { label: "Open meeting minutes", href: "/app/jarvis?tab=meetings" }
+        { label: "Open meeting minutes", href: "/app/jarvis/meetings" }
       );
     }
     case "get_meeting": {
@@ -467,7 +467,7 @@ async function runTool(ctx: ToolCtx, name: ToolName, rawArgs: unknown): Promise<
       });
       return ok(`Directive ${d.id} is now active for ${d.targetName}: "${d.text}"`, `Directive → ${d.targetName}`, short(d.text), {
         label: "Open directives",
-        href: "/app/jarvis?tab=directives",
+        href: "/app/jarvis/directives",
       });
     }
     case "revoke_directive": {

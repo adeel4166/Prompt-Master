@@ -10,6 +10,8 @@ interface JarvisOrbProps {
   audioLevel?: number; // 0 to 1
   onClick: () => void;
   micSupported: boolean;
+  /** Smaller core for side panels and dialogs. */
+  compact?: boolean;
 }
 
 const STATE_CONFIG: Record<
@@ -24,8 +26,8 @@ const STATE_CONFIG: Record<
   }
 > = {
   idle: {
-    label: "STANDBY",
-    sublabel: "Tap core or press mic to speak",
+    label: "READY",
+    sublabel: "Tap to talk",
     ringColor: "border-cyan-400/40",
     glowColor: "shadow-[0_0_60px_rgba(34,211,238,0.28)]",
     coreGradient: "from-cyan-400 via-sky-500 to-blue-700",
@@ -33,15 +35,15 @@ const STATE_CONFIG: Record<
   },
   listening: {
     label: "LISTENING",
-    sublabel: "Voice link active — speak command",
+    sublabel: "Listening… tap to stop",
     ringColor: "border-emerald-400/70",
     glowColor: "shadow-[0_0_85px_rgba(16,185,129,0.5)]",
     coreGradient: "from-emerald-300 via-teal-400 to-cyan-600",
     badgeBg: "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-400/40",
   },
   thinking: {
-    label: "PROCESSING",
-    sublabel: "Querying MySQL & executing protocols",
+    label: "THINKING",
+    sublabel: "Working on it…",
     ringColor: "border-amber-400/70",
     glowColor: "shadow-[0_0_80px_rgba(251,191,36,0.45)]",
     coreGradient: "from-amber-300 via-orange-400 to-indigo-600",
@@ -49,7 +51,7 @@ const STATE_CONFIG: Record<
   },
   speaking: {
     label: "SPEAKING",
-    sublabel: "Neural voice synthesis active",
+    sublabel: "Speaking… tap to stop",
     ringColor: "border-sky-400/80",
     glowColor: "shadow-[0_0_95px_rgba(56,189,248,0.6)]",
     coreGradient: "from-sky-300 via-cyan-400 to-indigo-600",
@@ -57,18 +59,18 @@ const STATE_CONFIG: Record<
   },
 };
 
-export function JarvisOrb({ state, audioLevel = 0, onClick, micSupported }: JarvisOrbProps) {
+export function JarvisOrb({ state, audioLevel = 0, onClick, micSupported, compact = false }: JarvisOrbProps) {
   const cfg = STATE_CONFIG[state];
   const dynamicScale = state === "listening" || state === "speaking" ? 1 + Math.min(0.14, audioLevel * 0.16) : 1;
 
   return (
-    <div className="flex flex-col items-center justify-center py-4 select-none">
+    <div className={`flex flex-col items-center justify-center select-none ${compact ? "py-2" : "py-4"}`}>
       {/* Interactive Holographic Core Button */}
       <button
         type="button"
         onClick={onClick}
         aria-label={state === "listening" ? "Stop listening" : "Activate Jarvis voice command"}
-        className="group relative flex h-52 w-52 items-center justify-center rounded-full focus:outline-none"
+        className={`group relative flex items-center justify-center rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${compact ? "h-40 w-40" : "h-52 w-52"}`}
       >
         {/* Ambient Plasma Halo */}
         <div
@@ -139,7 +141,7 @@ export function JarvisOrb({ state, audioLevel = 0, onClick, micSupported }: Jarv
 
         {/* Central Glowing Neural Sphere */}
         <div
-          className={`relative z-10 flex h-24 w-24 items-center justify-center rounded-full bg-gradient-to-br ${cfg.coreGradient} p-[2px] transition-transform duration-200 group-hover:scale-105`}
+          className={`relative z-10 flex ${compact ? "h-20 w-20" : "h-24 w-24"} items-center justify-center rounded-full bg-gradient-to-br ${cfg.coreGradient} p-[2px] transition-transform duration-200 group-hover:scale-105`}
           style={{ transform: `scale(${dynamicScale})` }}
         >
           <div className="flex h-full w-full flex-col items-center justify-center rounded-full bg-white/85 dark:bg-[#050b18]/85 backdrop-blur-md">

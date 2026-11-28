@@ -36,6 +36,7 @@ import {
   Megaphone,
   Wrench,
 } from "lucide-react";
+import { JARVIS_SECTIONS } from "@/components/jarvis/jarvis-sections";
 import { useWorkspaceStore } from "@/lib/store";
 import { PRODUCT_SHORT_NAME } from "@/lib/config";
 import { copy } from "@/lib/i18n";
@@ -76,6 +77,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [projectsExpanded, setProjectsExpanded] = useState(pathname.startsWith("/app/projects"));
   const [skillsExpanded, setSkillsExpanded] = useState(pathname.startsWith("/app/skills"));
   const [settingsExpanded, setSettingsExpanded] = useState(pathname.startsWith("/app/settings"));
+  const [jarvisExpanded, setJarvisExpanded] = useState(pathname.startsWith("/app/jarvis"));
+  useEffect(() => {
+    if (pathname.startsWith("/app/jarvis")) setJarvisExpanded(true);
+  }, [pathname]);
   const [emergencyDialogOpen, setEmergencyDialogOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
 
@@ -151,23 +156,56 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           {copy.nav.office}
         </Link>
 
-        {/* Dedicated Jarvis CEO Page */}
-        <Link
-          href="/app/jarvis"
-          onClick={() => setMobileNavOpen(false)}
-          className={cn(
-            "flex items-center justify-between rounded-lg px-3 py-2 text-xs font-medium transition-colors",
-            pathname.startsWith("/app/jarvis")
-              ? "bg-primary/10 text-primary font-semibold"
-              : "text-muted-foreground hover:bg-accent hover:text-foreground"
+        {/* Jarvis (AI CEO): chat plus its management pages */}
+        <div>
+          <div className="flex items-center">
+            <Link
+              href="/app/jarvis"
+              onClick={() => setMobileNavOpen(false)}
+              className={cn(
+                "flex flex-1 items-center gap-2.5 rounded-l-lg px-3 py-2 text-xs font-medium transition-colors",
+                pathname.startsWith("/app/jarvis")
+                  ? "bg-primary/10 text-primary font-semibold"
+                  : "text-muted-foreground hover:bg-accent hover:text-foreground"
+              )}
+            >
+              <Sparkles className="h-4 w-4 shrink-0" />
+              Jarvis
+              <Badge variant="green" className="ml-auto px-1.5 py-0 text-[9px]">CEO</Badge>
+            </Link>
+            <button
+              type="button"
+              onClick={() => setJarvisExpanded((v) => !v)}
+              aria-label="Toggle Jarvis menu"
+              aria-expanded={jarvisExpanded}
+              className="rounded-r-lg px-2 py-2 text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              {jarvisExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+            </button>
+          </div>
+          {jarvisExpanded && (
+            <div className="mt-1 ml-5 space-y-0.5 border-l border-border pl-3">
+              {JARVIS_SECTIONS.map((sec) => {
+                const Icon = sec.icon;
+                const active = sec.href === "/app/jarvis" ? pathname === "/app/jarvis" : pathname.startsWith(sec.href);
+                return (
+                  <Link
+                    key={sec.href}
+                    href={sec.href}
+                    onClick={() => setMobileNavOpen(false)}
+                    className={cn(
+                      "flex items-center gap-1.5 rounded-md px-2 py-1.5 text-[11px] transition-colors",
+                      active ? "bg-primary/10 font-semibold text-primary" : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                    )}
+                  >
+                    <Icon className="h-3 w-3 shrink-0" />
+                    <span className="truncate">{sec.label}</span>
+                  </Link>
+                );
+              })}
+            </div>
           )}
-        >
-          <span className="flex items-center gap-2.5">
-            <Sparkles className="h-4 w-4 shrink-0" />
-            Jarvis
-          </span>
-          <Badge variant="green" className="px-1.5 py-0 text-[9px]">CEO</Badge>
-        </Link>
+        </div>
 
         {/* Dynamic Departments Dropdown */}
         <div>

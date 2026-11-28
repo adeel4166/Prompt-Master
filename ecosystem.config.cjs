@@ -3,6 +3,8 @@
  * - web:    Next.js production dashboard & /api/* server
  * - worker: BullMQ Redis async sandbox & 3-agent pipeline worker
  * - bot:    24/7 Discord Gateway control plane bot
+ * - stt:    local Whisper speech-to-text for Jarvis (127.0.0.1:3019). Needs a Python venv:
+ *           python3 -m venv /opt/pm-whisper && /opt/pm-whisper/bin/pip install faster-whisper "av<16"
  */
 module.exports = {
   apps: [
@@ -42,6 +44,20 @@ module.exports = {
       max_memory_restart: "512M",
       env: {
         NODE_ENV: "production",
+      },
+    },
+    {
+      name: "pm-stt",
+      script: "scripts/stt-server.py",
+      interpreter: "/opt/pm-whisper/bin/python",
+      instances: 1,
+      exec_mode: "fork",
+      autorestart: true,
+      max_memory_restart: "1500M",
+      env: {
+        STT_PORT: "3019",
+        STT_MODEL: "small",
+        STT_IDLE_SECONDS: "600",
       },
     },
   ],

@@ -170,7 +170,7 @@ export async function resolveWorkspaceVoiceEntitlement(
 export type SynthesizeResult =
   | { kind: "off" }
   | { kind: "browser"; text: string; lang: string }
-  | { kind: "audio"; buffer: Buffer; contentType: string; provider: string }
+  | { kind: "audio"; buffer: Buffer; contentType: string; provider: string; note?: string }
   | { kind: "error"; status: number; reason: string };
 
 export async function synthesizeJarvisSpeech(
@@ -235,6 +235,32 @@ export async function synthesizeJarvisSpeech(
   }
 
   // MODE 2: BYOK Voice Provider (ElevenLabs, Deepgram, Cartesia, OpenAI)
+  const byok = await synthesizeByok(workspaceId, text, prefs, persona);
+  if (byok.kind !== "error") return byok;
+
+  // The user's own voice key failed (quota used up, key revoked, provider outage). Fall back to the
+  // built-in neural voice in the same persona so Jarvis keeps speaking, before trying the device voice.
+  if (isPlatformVoiceInstalled() && ent.entitled && (ent.charLimit <= 0 || ent.charsUsed + text.length <= ent.charLimit)) {
+    try {
+      const buffer = await edgeTtsSynthesize(text, persona.id, prefs.speed);
+      if (buffer.length >= 100) {
+        await tenant.workspace.update({ builtInVoiceCharsUsed: ent.charsUsed + text.length });
+        return { kind: "audio", buffer, contentType: "audio/mpeg", provider: "platform_edge_tts_fallback", note: byok.reason };
+      }
+    } catch {
+      // fall through to the original error
+    }
+  }
+  return byok;
+}
+
+async function synthesizeByok(
+  workspaceId: string,
+  text: string,
+  prefs: JarvisVoicePrefsJson,
+  persona: ReturnType<typeof pickVoiceForText>
+): Promise<SynthesizeResult> {
+  const tenant = withWorkspaceScope(workspaceId);
   const conn = await tenant.providers.getByProvider(prefs.provider);
   if (!conn || conn.cliSessionStatus === "disconnected" || !conn.encryptedSecret || conn.authMethod !== "api_key") {
     return { kind: "error", status: 400, reason: `No ${prefs.provider} API key is connected for voice.` };

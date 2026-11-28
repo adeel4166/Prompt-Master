@@ -1161,3 +1161,22 @@ export const agentMessages = mysqlTable(
     index("amsg_thread_idx").on(t.workspaceId, t.threadId),
   ]
 );
+
+/** Executive Protocols: each user's own one-click Jarvis commands (editable, reorderable). */
+export const jarvisProtocols = mysqlTable(
+  "jarvis_protocols",
+  {
+    id: varchar("id", { length: 36 }).primaryKey(),
+    workspaceId: varchar("workspace_id", { length: 36 })
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    userId: varchar("user_id", { length: 36 }).notNull(),
+    label: varchar("label", { length: 60 }).notNull(),
+    command: varchar("command", { length: 1000 }).notNull(),
+    icon: varchar("icon", { length: 24 }).notNull().default("zap"),
+    pinned: boolean("pinned").notNull().default(false),
+    sortOrder: int("sort_order").notNull().default(0),
+    createdAt: timestamp("created_at", { fsp: 3 }).defaultNow().notNull(),
+  },
+  (t) => [index("jproto_workspace_user_idx").on(t.workspaceId, t.userId, t.sortOrder)]
+);

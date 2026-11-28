@@ -1,0 +1,35 @@
+import {
+  AlertTriangle,
+  BarChart3,
+  Brain,
+  CalendarClock,
+  Cpu,
+  FileText,
+  Gavel,
+  MessagesSquare,
+  Radio,
+  Rocket,
+  ShieldCheck,
+  Target,
+  Users,
+  Zap,
+  type LucideIcon,
+} from "lucide-react";
+import type { ProtocolIcon } from "@/lib/jarvis-protocols";
+
+export const PROTOCOL_ICON_MAP: Record<ProtocolIcon, LucideIcon> = {
+  radio: Radio,
+  shield: ShieldCheck,
+  users: Users,
+  alert: AlertTriangle,
+  gavel: Gavel,
+  chart: BarChart3,
+  messages: MessagesSquare,
+  cpu: Cpu,
+  zap: Zap,
+  target: Target,
+  calendar: CalendarClock,
+  rocket: Rocket,
+  file: FileText,
+  brain: Brain,
+};

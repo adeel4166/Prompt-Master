@@ -2,61 +2,59 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
-  Send,
-  ArrowRight,
-  Bot,
-  ShieldCheck,
-  BarChart3,
-  HelpCircle,
-  AlertTriangle,
-  MessageSquareMore,
   Activity,
+  ArrowDown,
+  ArrowRight,
+  BarChart3,
+  Bot,
+  Brain,
+  Check,
+  CheckCircle2,
+  Copy,
+  Eraser,
+  FileText,
+  HelpCircle,
+  ImageIcon,
+  Loader2,
+  MessageSquareMore,
+  Mic,
+  MoreVertical,
+  Paperclip,
+  Pause,
+  Play,
+  Plus,
+  Radio,
+  RefreshCw,
+  Send,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  Terminal,
+  Trash2,
   Volume2,
   VolumeX,
-  Settings,
-  Mic,
-  MicOff,
-  Square,
-  Zap,
-  Terminal,
-  CheckCircle2,
-  XCircle,
-  Radio,
-  Cpu,
-  Play,
-  Pause,
-  Sparkles,
-  RefreshCw,
-  Paperclip,
-  FileText,
-  ImageIcon,
   X,
-  Loader2,
-  Users,
-  Gavel,
-  MessagesSquare,
-  Eraser,
-  Brain,
-  Copy,
-  Check,
-  ArrowDown,
-  Trash2,
-  Plus,
+  XCircle,
+  Zap,
 } from "lucide-react";
 import { Dialog } from "@/components/ui/dialog";
-import { JarvisCommandCenter, type CommandCenterTab } from "@/components/jarvis/jarvis-command-center";
+import { Badge, Button } from "@/components/ui/primitives";
 import { LISTEN_LANGUAGES } from "@/lib/voice-catalog";
 import { useWorkspaceStore } from "@/lib/store";
 import {
   JarvisVoiceSettingsModal,
   playJarvisSpeech,
-  setJarvisAudioListener,
   stopJarvisSpeech,
+  unlockJarvisAudio,
   type VoiceEntitlementState,
 } from "@/components/jarvis/voice-settings-modal";
 import { JarvisOrb, type JarvisCoreState } from "@/components/jarvis/jarvis-orb";
-import { Badge, Button } from "@/components/ui/primitives";
+import { useJarvisVoiceInput } from "@/components/jarvis/use-jarvis-voice-input";
+import { PROTOCOL_ICON_MAP } from "@/components/jarvis/protocol-icons";
+import type { JarvisProtocol } from "@/lib/jarvis-protocols";
 import { formatCurrency, formatRelativeTime, formatTokens } from "@/lib/utils";
 import type { JarvisExecutedAction } from "@/lib/server/jarvis";
 
@@ -87,53 +85,22 @@ interface RichJarvisMessage {
   timestamp: string;
   actionLink?: { label: string; href: string };
   executedActions?: JarvisExecutedAction[];
-  telemetry?: {
-    provider: string;
-    model: string;
-    runtimeMs: number;
-    inputTokens: number;
-    outputTokens: number;
-    costUsd: number;
-  };
+  telemetry?: { provider: string; model: string; runtimeMs: number; inputTokens: number; outputTokens: number; costUsd: number };
+  failed?: boolean;
 }
-
-interface BrowserSpeechRecognitionEvent {
-  resultIndex: number;
-  results: {
-    length: number;
-    [index: number]: {
-      isFinal: boolean;
-      0: { transcript: string };
-    };
-  };
-}
-
-interface BrowserSpeechRecognition {
-  continuous: boolean;
-  interimResults: boolean;
-  lang: string;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-  onresult: ((e: BrowserSpeechRecognitionEvent) => void) | null;
-  onerror: ((e: { error: string }) => void) | null;
-  onend: (() => void) | null;
-}
-
-const EXECUTIVE_PROTOCOLS = [
-  { label: "Executive Briefing", command: "Give me a full executive briefing of the company", icon: Radio },
-  { label: "Audit All Agents", command: "Audit every agent and tell me who is performing well and who needs attention", icon: ShieldCheck },
-  { label: "Daily Stand-up Meeting", command: "Hold a stand-up meeting with all agents now about today's priorities and turn the action items into tasks", icon: Users },
-  { label: "Diagnose Stuck Agents", command: "Which agents are stuck right now and why? Pause the stuck ones.", icon: AlertTriangle },
-  { label: "Issue a Directive", command: "Issue a company-wide directive: every agent reports blockers immediately and gives clear deadlines", icon: Gavel },
-  { label: "Audit Token Burn", command: "How is our token budget and API spend this month?", icon: BarChart3 },
-  { label: "Agents Sync-up", command: "Get the agents to talk to each other and coordinate on their open tasks, then summarize", icon: MessagesSquare },
-  { label: "Review Approvals", command: "Summarize pending approvals and high-risk items", icon: Cpu },
-];
 
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
+/** Meetings and agent conversations can take a few minutes; beyond this the request is treated as lost. */
+const CHAT_TIMEOUT_MS = 5 * 60 * 1000;
+
+/** Old saved replies link to /app/jarvis?tab=x; those pages now live at /app/jarvis/x. */
+function normalizeHref(href: string): string {
+  const m = href.match(/^\/app\/jarvis\?tab=(meetings|directives|comms)/);
+  return m ? `/app/jarvis/${m[1]}` : href;
+}
 
 export default function JarvisPage() {
+  const router = useRouter();
   const company = useWorkspaceStore((s) => s.company);
   const departments = useWorkspaceStore((s) => s.departments);
   const agents = useWorkspaceStore((s) => s.agents);
@@ -141,59 +108,43 @@ export default function JarvisPage() {
   const questions = useWorkspaceStore((s) => s.questions);
   const alerts = useWorkspaceStore((s) => s.alerts);
   const refreshWorkspaceLive = useWorkspaceStore((s) => s.refreshWorkspaceLive);
-  const hydratedFromServer = useWorkspaceStore((s) => s.hydratedFromServer);
   const pushToast = useWorkspaceStore((s) => s.pushToast);
 
   const [messages, setMessages] = useState<RichJarvisMessage[]>([]);
-  const messagesRef = useRef<RichJarvisMessage[]>([]);
-  messagesRef.current = messages;
-
   const [input, setInput] = useState("");
-  const [suggestedFollowups] = useState<string[]>([
-    "Give me a full executive briefing",
-    "Audit my agents",
-    "Arrange a meeting with my team",
-  ]);
-  const [tabParam, setTabParam] = useState<string | null>(null);
-  useEffect(() => {
-    // Read ?tab= on the client (links from Jarvis replies, e.g. /app/jarvis?tab=meetings).
-    const read = () => setTabParam(new URLSearchParams(window.location.search).get("tab"));
-    read();
-    window.addEventListener("popstate", read);
-    return () => window.removeEventListener("popstate", read);
-  }, []);
-  const ccTab: CommandCenterTab = tabParam === "directives" || tabParam === "comms" ? tabParam : "meetings";
-  const [ccRefresh, setCcRefresh] = useState(0);
   const [pending, setPending] = useState<PendingAttachment[]>([]);
   const [dragOver, setDragOver] = useState(false);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [historyLoaded, setHistoryLoaded] = useState(false);
-  const [coreState, setCoreState] = useState<JarvisCoreState>("idle");
+  const [thinking, setThinking] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
-  const [interimTranscript, setInterimTranscript] = useState("");
-  const [micSupported, setMicSupported] = useState(true);
   const [handsFree, setHandsFree] = useState(false);
   const [speechLang, setSpeechLang] = useState("en-US");
-  const [voiceModalOpen, setVoiceModalOpen] = useState(false);
   const [voiceState, setVoiceState] = useState<VoiceEntitlementState | null>(null);
-  const [recentTools, setRecentTools] = useState<JarvisExecutedAction[]>([]);
-
-  const endRef = useRef<HTMLDivElement | null>(null);
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const stickToBottomRef = useRef(true);
-  const [showJump, setShowJump] = useState(false);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [protocols, setProtocols] = useState<JarvisProtocol[]>([]);
   const [memories, setMemories] = useState<{ id: string; content: string; source: string; createdAt: string }[]>([]);
   const [memoryDraft, setMemoryDraft] = useState("");
+
+  const [voiceModalOpen, setVoiceModalOpen] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [overviewOpen, setOverviewOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [protocolMenuOpen, setProtocolMenuOpen] = useState(false);
+  const [showJump, setShowJump] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
-  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioChunksRef = useRef<Blob[]>([]);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const busyRef = useRef(false);
   const handsFreeRef = useRef(handsFree);
   handsFreeRef.current = handsFree;
+  const voiceRef = useRef(voiceState);
+  voiceRef.current = voiceState;
+  const blockedNoticeRef = useRef(false);
 
-  // Load workspace voice entitlement + preferences, and this user's saved Jarvis conversation
+  // ── Initial load: voice prefs, memory, protocols and the saved conversation ──
   useEffect(() => {
     void fetch("/api/jarvis/voice")
       .then((r) => (r.ok ? r.json() : null))
@@ -209,45 +160,20 @@ export default function JarvisPage() {
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => d?.memories && setMemories(d.memories))
       .catch(() => {});
+    void fetch("/api/jarvis/protocols")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => d?.protocols && setProtocols(d.protocols))
+      .catch(() => {});
     void fetch("/api/jarvis/history")
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (d?.messages) setMessages(d.messages as RichJarvisMessage[]);
-      })
-      .catch(() => {})
+      .then((d) => d?.messages && setMessages(d.messages as RichJarvisMessage[]))
+      .catch(() => pushToast({ title: "Could not load your conversation", description: "Check your connection and refresh.", variant: "warning" }))
       .finally(() => setHistoryLoaded(true));
+    return () => stopJarvisSpeech();
+  }, [pushToast]);
 
-    if (typeof window !== "undefined") {
-      const w = window as unknown as {
-        SpeechRecognition?: new () => BrowserSpeechRecognition;
-        webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
-      };
-      const hasSpeechApi = Boolean(w.SpeechRecognition || w.webkitSpeechRecognition);
-      const hasMediaRecorder = Boolean(
-        window.isSecureContext &&
-          typeof navigator.mediaDevices?.getUserMedia === "function" &&
-          typeof MediaRecorder !== "undefined"
-      );
-      setMicSupported(hasSpeechApi || hasMediaRecorder);
-    }
-
-    return () => {
-      stopJarvisSpeech();
-      recognitionRef.current?.abort();
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
-        mediaRecorderRef.current.stop();
-      }
-    };
-  }, []);
-
-  useEffect(() => {
-    if (tabParam) document.getElementById("jarvis-command-center")?.scrollIntoView({ behavior: "smooth" });
-  }, [tabParam]);
-
-  // Transcript scrolling: only the transcript box scrolls (never the page), and only when the user
-  // is already at the bottom or just sent a message. Scrolling up to read keeps your position, and a
-  // "new messages" button appears instead of yanking the view down.
-  const scrollTranscriptToBottom = useCallback((smooth = true) => {
+  // ── Transcript scrolling: only the transcript box scrolls, and only if you're at the bottom ──
+  const scrollToBottom = useCallback((smooth = true) => {
     const el = scrollRef.current;
     if (!el) return;
     el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
@@ -263,22 +189,339 @@ export default function JarvisPage() {
     if (atBottom) setShowJump(false);
   }, []);
 
-  const lastMessageId = messages[messages.length - 1]?.id;
-  const lastSender = messages[messages.length - 1]?.sender;
+  const lastMessage = messages[messages.length - 1];
   useEffect(() => {
-    if (!historyLoaded) return;
-    if (stickToBottomRef.current || lastSender === "user") {
-      requestAnimationFrame(() => scrollTranscriptToBottom(messages.length > 1));
-    } else if (lastMessageId) {
+    if (!historyLoaded || !lastMessage) return;
+    if (stickToBottomRef.current || lastMessage.sender === "user") {
+      requestAnimationFrame(() => scrollToBottom(messages.length > 1));
+    } else {
       setShowJump(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lastMessageId, historyLoaded]);
+  }, [lastMessage?.id, historyLoaded]);
 
   useEffect(() => {
-    // The "thinking" bubble appears at the bottom; follow it only if the user is already there.
-    if (coreState === "thinking" && stickToBottomRef.current) requestAnimationFrame(() => scrollTranscriptToBottom());
-  }, [coreState, scrollTranscriptToBottom]);
+    if (thinking && stickToBottomRef.current) requestAnimationFrame(() => scrollToBottom());
+  }, [thinking, scrollToBottom]);
+
+  // ── Speech output ──
+  const voiceOn = Boolean(voiceState && voiceState.prefs.mode !== "off");
+
+  const speakText = useCallback(
+    async (text: string, opts: { relisten?: boolean; force?: boolean } = {}) => {
+      const v = voiceRef.current;
+      if (!v || v.prefs.mode === "off" || (!opts.force && v.prefs.autoSpeak === false)) return;
+      setSpeaking(true);
+      const result = await playJarvisSpeech(text, v.prefs);
+      setSpeaking(false);
+      if (result.blocked && !blockedNoticeRef.current) {
+        blockedNoticeRef.current = true;
+        pushToast({ title: "Sound was blocked", description: "Tap Speak on Jarvis's reply to hear it. After that, replies play automatically.", variant: "warning" });
+      } else if (!result.played && result.note && result.note !== "stopped") {
+        pushToast({ title: "Jarvis voice", description: result.note, variant: "warning" });
+      }
+      if (opts.relisten && handsFreeRef.current && result.note !== "stopped") {
+        setTimeout(() => startListeningRef.current?.(), 450);
+      }
+    },
+    [pushToast]
+  );
+
+  // Gentle animated level while Jarvis speaks (real metering of <audio> breaks playback on iOS).
+  useEffect(() => {
+    if (!speaking) return;
+    let t = 0;
+    const id = window.setInterval(() => {
+      t += 1;
+      setAudioLevel(0.35 + 0.3 * Math.abs(Math.sin(t / 2.3)) + Math.random() * 0.15);
+    }, 110);
+    return () => {
+      window.clearInterval(id);
+      setAudioLevel(0);
+    };
+  }, [speaking]);
+
+  // ── Files ──
+  const uploadFiles = useCallback(
+    async (files: File[]) => {
+      for (const file of files.slice(0, 10)) {
+        const localId = `p-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const isImage = file.type.startsWith("image/");
+        const kind: PendingAttachment["kind"] = isImage
+          ? "image"
+          : file.type === "application/pdf"
+          ? "pdf"
+          : /\.docx$/i.test(file.name)
+          ? "document"
+          : "text";
+        const name = file.name || (isImage ? "screenshot.png" : "file");
+        if (file.size > MAX_FILE_BYTES) {
+          pushToast({ title: "File too large", description: `${name} is over 20 MB.`, variant: "warning" });
+          continue;
+        }
+        const previewUrl = isImage ? URL.createObjectURL(file) : undefined;
+        setPending((prev) => [...prev, { localId, name, kind, previewUrl, status: "uploading" }]);
+        try {
+          const fd = new FormData();
+          fd.append("file", file, name);
+          const res = await fetch("/api/jarvis/attachments", { method: "POST", body: fd });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || `Upload failed (${res.status})`);
+          setPending((prev) => prev.map((p) => (p.localId === localId ? { ...p, status: "ready", ref: data.attachment } : p)));
+          if (data.attachment?.note) pushToast({ title: name, description: data.attachment.note, variant: "warning" });
+        } catch (err) {
+          setPending((prev) => prev.map((p) => (p.localId === localId ? { ...p, status: "error", error: (err as Error).message } : p)));
+          pushToast({ title: `Could not attach ${name}`, description: (err as Error).message, variant: "destructive" });
+        }
+      }
+    },
+    [pushToast]
+  );
+
+  const removePending = (localId: string) => {
+    setPending((prev) => {
+      const p = prev.find((x) => x.localId === localId);
+      if (p?.previewUrl) URL.revokeObjectURL(p.previewUrl);
+      return prev.filter((x) => x.localId !== localId);
+    });
+  };
+
+  // ── Sending ──
+  const pendingRef = useRef(pending);
+  pendingRef.current = pending;
+
+  const sendCommand = useCallback(
+    async (rawText: string) => {
+      const clean = rawText.trim();
+      const pend = pendingRef.current;
+      const ready = pend.filter((p) => p.status === "ready" && p.ref).map((p) => p.ref!) as JarvisAttachmentRef[];
+      if (busyRef.current) return;
+      if (pend.some((p) => p.status === "uploading")) {
+        pushToast({ title: "Please wait", description: "Files are still uploading.", variant: "warning" });
+        return;
+      }
+      if (!clean && ready.length === 0) return;
+
+      busyRef.current = true;
+      stopJarvisSpeech();
+      setInput("");
+      if (inputRef.current) inputRef.current.style.height = "auto";
+      pend.forEach((p) => p.previewUrl && URL.revokeObjectURL(p.previewUrl));
+      setPending([]);
+      setProtocolMenuOpen(false);
+
+      const userMsg: RichJarvisMessage = {
+        id: `u-${Date.now()}`,
+        sender: "user",
+        text: clean || "Please look at the attached file(s).",
+        attachments: ready,
+        timestamp: new Date().toISOString(),
+      };
+      setMessages((prev) => [...prev, userMsg]);
+      setThinking(true);
+
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), CHAT_TIMEOUT_MS);
+      try {
+        const res = await fetch("/api/jarvis/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: clean, attachmentIds: ready.map((r) => r.id) }),
+          signal: controller.signal,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `Jarvis request failed (${res.status})`);
+
+        const actions: JarvisExecutedAction[] = data.executedActions ?? [];
+        if (actions.length > 0) void refreshWorkspaceLive();
+
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: data.messageId || `j-${Date.now()}`,
+            sender: "jarvis",
+            text: data.reply,
+            spokenReply: data.spokenReply,
+            timestamp: new Date().toISOString(),
+            actionLink: data.actionLink,
+            executedActions: actions,
+            telemetry: data.telemetry,
+          },
+        ]);
+        if (Array.isArray(data.remembered) && data.remembered.length > 0) {
+          void fetch("/api/jarvis/memory")
+            .then((r) => (r.ok ? r.json() : null))
+            .then((d) => d?.memories && setMemories(d.memories))
+            .catch(() => {});
+          pushToast({ title: "Jarvis will remember this", description: data.remembered.join(" · ").slice(0, 160), variant: "success" });
+        }
+        setThinking(false);
+        busyRef.current = false;
+        await speakText(data.spokenReply || data.reply, { relisten: true });
+      } catch (err) {
+        const aborted = (err as Error).name === "AbortError";
+        const message = aborted
+          ? "Jarvis took too long to answer. Long meetings may still finish in the background; check Meetings, or ask again."
+          : navigator.onLine === false
+          ? "You're offline. Reconnect and try again."
+          : (err as Error).message;
+        setMessages((prev) => [
+          ...prev,
+          { id: `e-${Date.now()}`, sender: "jarvis", text: message, timestamp: new Date().toISOString(), failed: true },
+        ]);
+        // Put the text back so it can be resent with one tap.
+        if (clean) setInput((cur) => cur || clean);
+      } finally {
+        window.clearTimeout(timer);
+        setThinking(false);
+        busyRef.current = false;
+      }
+    },
+    [pushToast, refreshWorkspaceLive, speakText]
+  );
+
+  // ── Voice input ──
+  const meterCleanupRef = useRef<(() => void) | null>(null);
+  const onStream = useCallback((stream: MediaStream | null) => {
+    meterCleanupRef.current?.();
+    meterCleanupRef.current = null;
+    if (!stream) {
+      setAudioLevel(0);
+      return;
+    }
+    try {
+      const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      src.connect(analyser);
+      const buf = new Uint8Array(analyser.fftSize);
+      const id = window.setInterval(() => {
+        analyser.getByteTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const v = (buf[i] - 128) / 128;
+          sum += v * v;
+        }
+        setAudioLevel(Math.min(1, Math.sqrt(sum / buf.length) * 3.5));
+      }, 80);
+      meterCleanupRef.current = () => {
+        window.clearInterval(id);
+        try {
+          src.disconnect();
+        } catch {}
+        void ctx.close().catch(() => {});
+      };
+    } catch {}
+  }, []);
+  useEffect(() => () => meterCleanupRef.current?.(), []);
+
+  const voice = useJarvisVoiceInput({
+    lang: speechLang,
+    onFinal: (text) => void sendCommand(text),
+    onNotice: (title, description, variant = "warning") => pushToast({ title, description, variant }),
+    onStream,
+  });
+
+  const startListening = useCallback(() => {
+    if (busyRef.current) return;
+    stopJarvisSpeech();
+    unlockJarvisAudio();
+    voice.start();
+  }, [voice]);
+  const startListeningRef = useRef(startListening);
+  startListeningRef.current = startListening;
+
+  const coreState: JarvisCoreState =
+    voice.state === "listening" ? "listening" : thinking || voice.state === "transcribing" ? "thinking" : speaking ? "speaking" : "idle";
+
+  const handleMic = () => {
+    unlockJarvisAudio();
+    if (voice.state === "listening") voice.stop();
+    else if (speaking) {
+      stopJarvisSpeech();
+      setSpeaking(false);
+    } else if (coreState === "idle") startListening();
+  };
+
+  // ── Deep links: ?ask=<command> runs a protocol; old ?tab= links go to the new pages ──
+  useEffect(() => {
+    if (!historyLoaded) return;
+    const params = new URLSearchParams(window.location.search);
+    const tab = params.get("tab");
+    if (tab && ["meetings", "directives", "comms"].includes(tab)) {
+      router.replace(`/app/jarvis/${tab}`);
+      return;
+    }
+    const ask = params.get("ask");
+    if (ask) {
+      window.history.replaceState(null, "", "/app/jarvis");
+      void sendCommand(ask.slice(0, 2000));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [historyLoaded]);
+
+  // Close popovers on outside click / Escape.
+  useEffect(() => {
+    if (!menuOpen && !protocolMenuOpen) return;
+    const onDown = (e: MouseEvent | TouchEvent) => {
+      const t = e.target as HTMLElement;
+      if (!t.closest("[data-popover]")) {
+        setMenuOpen(false);
+        setProtocolMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMenuOpen(false);
+        setProtocolMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("touchstart", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("touchstart", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen, protocolMenuOpen]);
+
+  // ── Settings actions ──
+  const savePrefs = async (prefs: VoiceEntitlementState["prefs"]) => {
+    const res = await fetch("/api/jarvis/voice", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prefs }),
+    });
+    if (res.ok) setVoiceState((await res.json()) as VoiceEntitlementState);
+    else pushToast({ title: "Could not save voice settings", variant: "warning" });
+  };
+
+  const saveListenLang = async (lang: string) => {
+    setSpeechLang(lang);
+    if (voiceState) await savePrefs({ ...voiceState.prefs, listenLang: lang });
+  };
+
+  const toggleVoice = async () => {
+    if (!voiceState) return;
+    unlockJarvisAudio();
+    const nextMode = voiceState.prefs.mode === "off" ? (voiceState.entitled ? "platform" : "browser") : "off";
+    if (nextMode === "off") stopJarvisSpeech();
+    await savePrefs({ ...voiceState.prefs, mode: nextMode as "off" | "browser" | "platform" | "byok", autoSpeak: true });
+  };
+
+  const clearConversation = async () => {
+    setMenuOpen(false);
+    if (!window.confirm("Start a new conversation? The chat on screen is cleared. Jarvis's long-term memory, company data, meetings and tasks stay.")) return;
+    const res = await fetch("/api/jarvis/history", { method: "DELETE" });
+    if (res.ok) {
+      setMessages([]);
+      pushToast({ title: "New conversation started", variant: "success" });
+    }
+  };
 
   const copyMessage = async (id: string, text: string) => {
     try {
@@ -311,1322 +554,490 @@ export default function JarvisPage() {
     await reloadMemories(await fetch(`/api/jarvis/memory?id=${encodeURIComponent(id)}`, { method: "DELETE" }));
   };
 
-  // ── Real audio level metering (Web Audio AnalyserNode) ──
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const meterCleanupRef = useRef<(() => void) | null>(null);
-  const meterKindRef = useRef<"mic" | "speech" | null>(null);
+  const pinned = protocols.filter((p) => p.pinned);
+  const listenLabel = LISTEN_LANGUAGES.find((l) => l.lang === speechLang)?.label ?? speechLang;
+  const voiceLabel = !voiceOn
+    ? "Voice off"
+    : voiceState?.prefs.mode === "platform"
+    ? "Neural voice"
+    : voiceState?.prefs.mode === "browser"
+    ? "Device voice"
+    : voiceState?.prefs.provider === "elevenlabs"
+    ? "ElevenLabs"
+    : voiceState?.prefs.provider ?? "Voice";
+  const statusText =
+    coreState === "listening"
+      ? voice.engine === "server"
+        ? "Listening… stops when you pause"
+        : "Listening…"
+      : voice.state === "transcribing"
+      ? "Converting voice to text…"
+      : thinking
+      ? "Thinking…"
+      : speaking
+      ? "Speaking…"
+      : "Online";
 
-  const getAudioCtx = useCallback((): AudioContext | null => {
-    if (typeof window === "undefined") return null;
-    if (!audioCtxRef.current) {
-      const Ctx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!Ctx) return null;
-      try {
-        audioCtxRef.current = new Ctx();
-      } catch {
-        return null;
-      }
-    }
-    if (audioCtxRef.current.state === "suspended") void audioCtxRef.current.resume().catch(() => {});
-    return audioCtxRef.current;
-  }, []);
-
-  const stopMeter = useCallback(() => {
-    meterCleanupRef.current?.();
-    meterCleanupRef.current = null;
-    meterKindRef.current = null;
-  }, []);
-
-  /** Connects a source to a fresh AnalyserNode and publishes its RMS level (0..1) to the orb. */
-  const startMeter = useCallback(
-    (kind: "mic" | "speech", connect: (ctx: AudioContext, analyser: AnalyserNode) => (() => void) | null) => {
-      stopMeter();
-      const ctx = getAudioCtx();
-      if (!ctx) return;
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 512;
-      let disconnect: (() => void) | null = null;
-      try {
-        disconnect = connect(ctx, analyser);
-      } catch {
-        disconnect = null;
-      }
-      if (!disconnect) return;
-      const buf = new Uint8Array(analyser.fftSize);
-      let raf = 0;
-      let last = 0;
-      const tick = (t: number) => {
-        analyser.getByteTimeDomainData(buf);
-        let sum = 0;
-        for (let i = 0; i < buf.length; i++) {
-          const v = (buf[i] - 128) / 128;
-          sum += v * v;
-        }
-        const rms = Math.sqrt(sum / buf.length);
-        if (t - last > 60) {
-          last = t;
-          setAudioLevel(Math.min(1, rms * 3.5));
-        }
-        raf = requestAnimationFrame(tick);
-      };
-      raf = requestAnimationFrame(tick);
-      meterKindRef.current = kind;
-      const detach = disconnect;
-      meterCleanupRef.current = () => {
-        cancelAnimationFrame(raf);
-        try {
-          detach();
-        } catch {}
-        setAudioLevel(0);
-      };
-    },
-    [getAudioCtx, stopMeter]
+  const overview = (
+    <JarvisOverview
+      companyName={company.name}
+      agents={agents}
+      departmentsCount={departments.length}
+      approvals={approvals}
+      questions={questions}
+      alerts={alerts}
+      todayTokens={company.todayTokens}
+      todayTokenLimit={company.todayTokenLimit}
+      busy={thinking}
+      onCommand={(c) => {
+        setOverviewOpen(false);
+        void sendCommand(c);
+      }}
+    />
   );
-
-  const meterMicStream = useCallback(
-    (stream: MediaStream, stopTracksOnDetach: boolean) => {
-      startMeter("mic", (ctx, analyser) => {
-        const src = ctx.createMediaStreamSource(stream);
-        src.connect(analyser);
-        return () => {
-          src.disconnect();
-          analyser.disconnect();
-          if (stopTracksOnDetach) stream.getTracks().forEach((tr) => tr.stop());
-        };
-      });
-    },
-    [startMeter]
-  );
-
-  // Meter Jarvis speech output: route each <audio> element through an analyser (only when the
-  // AudioContext is running, otherwise routing would silence playback).
-  useEffect(() => {
-    setJarvisAudioListener((el) => {
-      const ctx = getAudioCtx();
-      if (!ctx || ctx.state !== "running") return;
-      startMeter("speech", (c, analyser) => {
-        const src = c.createMediaElementSource(el);
-        src.connect(analyser);
-        analyser.connect(c.destination);
-        return () => {
-          src.disconnect();
-          analyser.disconnect();
-        };
-      });
-    });
-    return () => {
-      setJarvisAudioListener(null);
-      stopMeter();
-      void audioCtxRef.current?.close().catch(() => {});
-      audioCtxRef.current = null;
-    };
-  }, [getAudioCtx, startMeter, stopMeter]);
-
-  // Stop meters when their phase ends; without a live meter, derive a steady level from state.
-  useEffect(() => {
-    if (meterKindRef.current === "mic" && coreState !== "listening") stopMeter();
-    if (meterKindRef.current === "speech" && coreState !== "speaking") stopMeter();
-    if (!meterCleanupRef.current) {
-      setAudioLevel(coreState === "speaking" ? 0.55 : coreState === "listening" ? 0.35 : coreState === "thinking" ? 0.25 : 0);
-    }
-  }, [coreState, stopMeter]);
-
-  const speakText = useCallback(
-    async (text: string, autoRelisten = false, force = false) => {
-      if (!voiceState || voiceState.prefs.mode === "off" || (!force && voiceState.prefs.autoSpeak === false)) {
-        setCoreState("idle");
-        return;
-      }
-      setCoreState("speaking");
-      await playJarvisSpeech(text, voiceState.prefs);
-      setCoreState("idle");
-      if (autoRelisten && handsFreeRef.current) {
-        // Brief pause before re-opening mic in hands-free mode
-        setTimeout(() => {
-          startListeningRef.current?.();
-        }, 450);
-      }
-    },
-    [voiceState]
-  );
-
-  const uploadFiles = useCallback(
-    async (files: File[]) => {
-      for (const file of files.slice(0, 10)) {
-        const localId = `p-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        const isImage = file.type.startsWith("image/");
-        const kind: PendingAttachment["kind"] = isImage
-          ? "image"
-          : file.type === "application/pdf"
-          ? "pdf"
-          : /\.docx$/i.test(file.name)
-          ? "document"
-          : "text";
-        const name = file.name || (isImage ? "screenshot.png" : "file");
-        if (file.size > MAX_FILE_BYTES) {
-          pushToast({ title: "File too large", description: `${name} is over 20 MB.`, variant: "warning" });
-          continue;
-        }
-        const previewUrl = isImage ? URL.createObjectURL(file) : undefined;
-        setPending((prev) => [...prev, { localId, name, kind, previewUrl, status: "uploading" }]);
-        try {
-          const fd = new FormData();
-          fd.append("file", file, name);
-          const res = await fetch("/api/jarvis/attachments", { method: "POST", body: fd });
-          const data = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(data.error || `Upload failed (${res.status})`);
-          setPending((prev) => prev.map((p) => (p.localId === localId ? { ...p, status: "ready", ref: data.attachment } : p)));
-          if (data.attachment?.note) pushToast({ title: name, description: data.attachment.note, variant: "warning" });
-        } catch (err) {
-          setPending((prev) =>
-            prev.map((p) => (p.localId === localId ? { ...p, status: "error", error: (err as Error).message } : p))
-          );
-          pushToast({ title: `Could not attach ${name}`, description: (err as Error).message, variant: "destructive" });
-        }
-      }
-    },
-    [pushToast]
-  );
-
-  const removePending = (localId: string) => {
-    setPending((prev) => {
-      const p = prev.find((x) => x.localId === localId);
-      if (p?.previewUrl) URL.revokeObjectURL(p.previewUrl);
-      return prev.filter((x) => x.localId !== localId);
-    });
-  };
-
-  const sendCommand = useCallback(
-    async (rawText: string) => {
-      const clean = rawText.trim();
-      const ready = pending.filter((p) => p.status === "ready" && p.ref).map((p) => p.ref!) as JarvisAttachmentRef[];
-      if (pending.some((p) => p.status === "uploading")) {
-        pushToast({ title: "Please wait", description: "Files are still uploading.", variant: "warning" });
-        return;
-      }
-      if (!clean && ready.length === 0) return;
-
-      stopJarvisSpeech();
-      getAudioCtx();
-      setInput("");
-      setInterimTranscript("");
-      pending.forEach((p) => p.previewUrl && URL.revokeObjectURL(p.previewUrl));
-      setPending([]);
-
-      const userMsg: RichJarvisMessage = {
-        id: `u-${Date.now()}`,
-        sender: "user",
-        text: clean || "Please look at the attached file(s).",
-        attachments: ready,
-        timestamp: new Date().toISOString(),
-      };
-      setMessages((prev) => [...prev, userMsg]);
-      setCoreState("thinking");
-
-      try {
-        const res = await fetch("/api/jarvis/chat", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: clean, attachmentIds: ready.map((r) => r.id) }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          throw new Error(data.error || `Jarvis request failed (${res.status})`);
-        }
-
-        const actions: JarvisExecutedAction[] = data.executedActions ?? [];
-        if (actions.length > 0) {
-          setRecentTools((prev) => [...actions, ...prev].slice(0, 8));
-          // Re-hydrate live store so new agents, tasks, meetings and directives show immediately
-          void refreshWorkspaceLive();
-          setCcRefresh((n) => n + 1);
-        }
-
-        const jarvisMsg: RichJarvisMessage = {
-          id: data.messageId || `j-${Date.now()}`,
-          sender: "jarvis",
-          text: data.reply,
-          spokenReply: data.spokenReply,
-          timestamp: new Date().toISOString(),
-          actionLink: data.actionLink,
-          executedActions: actions,
-          telemetry: data.telemetry,
-        };
-        setMessages((prev) => [...prev, jarvisMsg]);
-        if (Array.isArray(data.remembered) && data.remembered.length > 0) {
-          void fetch("/api/jarvis/memory")
-            .then((r) => (r.ok ? r.json() : null))
-            .then((d) => d?.memories && setMemories(d.memories))
-            .catch(() => {});
-          pushToast({ title: "Jarvis will remember this", description: data.remembered.join(" · ").slice(0, 160), variant: "success" });
-        }
-
-        if (voiceState && voiceState.prefs.mode !== "off" && voiceState.prefs.autoSpeak !== false) {
-          await speakText(data.spokenReply || data.reply, true);
-        } else {
-          setCoreState("idle");
-        }
-      } catch (err) {
-        setCoreState("idle");
-        pushToast({
-          title: "Jarvis error",
-          description: (err as Error).message,
-          variant: "destructive",
-        });
-      }
-    },
-    [getAudioCtx, refreshWorkspaceLive, pushToast, speakText, voiceState, pending]
-  );
-
-  const clearConversation = async () => {
-    if (!window.confirm("Start a new conversation? This clears the chat on screen. Jarvis's long-term memory, company data, meetings and tasks stay.")) return;
-    const res = await fetch("/api/jarvis/history", { method: "DELETE" });
-    if (res.ok) {
-      setMessages([]);
-      pushToast({ title: "New conversation started", variant: "success" });
-    }
-  };
-
-  const saveListenLang = async (lang: string) => {
-    setSpeechLang(lang);
-    if (!voiceState) return;
-    const res = await fetch("/api/jarvis/voice", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prefs: { ...voiceState.prefs, listenLang: lang } }),
-    });
-    if (res.ok) setVoiceState((await res.json()) as VoiceEntitlementState);
-  };
-
-  const stopListening = useCallback(() => {
-    try {
-      recognitionRef.current?.stop();
-    } catch {}
-    recognitionRef.current = null;
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
-      try {
-        mediaRecorderRef.current.stop();
-      } catch {}
-    }
-    setInterimTranscript("");
-    setCoreState((prev) => (prev === "listening" ? "idle" : prev));
-  }, []);
-
-  const startListening = useCallback(() => {
-    if (typeof window === "undefined") return;
-    // Create/resume the AudioContext inside the user gesture so later metering/playback is allowed.
-    getAudioCtx();
-
-    // 1. Check Secure Context first (HTTP LAN IPs like http://192.168.x.x:3000 block mic on mobile)
-    if (!window.isSecureContext) {
-      pushToast({
-        title: "HTTPS Required for Phone Microphone",
-        description:
-          "Mobile browsers block the mic on http://192.168.x.x. Run with HTTPS (or tap the input below and use your phone keyboard's 🎙️ dictation key).",
-        variant: "warning",
-      });
-      inputRef.current?.focus();
-      return;
-    }
-
-    const w = window as unknown as {
-      SpeechRecognition?: new () => BrowserSpeechRecognition;
-      webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
-    };
-    const SpeechRec = w.SpeechRecognition || w.webkitSpeechRecognition;
-
-    // 2. Fallback to MediaRecorder -> /api/jarvis/transcribe on browsers without SpeechRecognition (e.g. Chrome on iOS over HTTPS)
-    if (!SpeechRec) {
-      if (typeof navigator.mediaDevices?.getUserMedia === "function" && typeof MediaRecorder !== "undefined") {
-        stopJarvisSpeech();
-        navigator.mediaDevices
-          .getUserMedia({ audio: true })
-          .then((stream) => {
-            const recorder = new MediaRecorder(stream);
-            audioChunksRef.current = [];
-            recorder.ondataavailable = (ev) => {
-              if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
-            };
-            recorder.onstop = async () => {
-              stream.getTracks().forEach((t) => t.stop());
-              mediaRecorderRef.current = null;
-              const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || "audio/webm" });
-              if (blob.size < 500) {
-                setCoreState("idle");
-                return;
-              }
-              setCoreState("thinking");
-              setInterimTranscript("Transcribing audio...");
-              try {
-                const fd = new FormData();
-                fd.append("audio", blob, "command.webm");
-                fd.append("lang", speechLang);
-                const res = await fetch("/api/jarvis/transcribe", { method: "POST", body: fd });
-                const data = (await res.json()) as { transcript?: string; error?: string };
-                setInterimTranscript("");
-                if (res.ok && data.transcript) {
-                  void sendCommand(data.transcript);
-                } else {
-                  setCoreState("idle");
-                  pushToast({
-                    title: "Voice Transcription",
-                    description: data.error || "Could not transcribe audio.",
-                    variant: "warning",
-                  });
-                }
-              } catch {
-                setCoreState("idle");
-                setInterimTranscript("");
-              }
-            };
-            mediaRecorderRef.current = recorder;
-            recorder.start();
-            meterMicStream(stream, false);
-            setCoreState("listening");
-            setInterimTranscript("Recording voice... tap Stop Mic when finished");
-          })
-          .catch(() => {
-            setCoreState("idle");
-            pushToast({
-              title: "Microphone Permission Denied",
-              description: "Allow microphone access in your browser settings to speak to Jarvis.",
-              variant: "warning",
-            });
-          });
-        return;
-      }
-
-      pushToast({
-        title: "Use Safari on iPhone or Keyboard 🎙️",
-        description:
-          "Chrome on iPhone restricts Web Speech API. Open this link in iPhone Safari over HTTPS, or tap the input box and use the iPhone keyboard mic.",
-        variant: "warning",
-      });
-      inputRef.current?.focus();
-      return;
-    }
-
-    stopJarvisSpeech();
-    try {
-      recognitionRef.current?.abort();
-    } catch {}
-
-    const recognition = new SpeechRec();
-    recognition.continuous = false;
-    recognition.interimResults = true;
-    recognition.lang = speechLang;
-
-    let finalSpoken = "";
-
-    recognition.onresult = (event) => {
-      let interim = "";
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const chunk = event.results[i][0].transcript;
-        if (event.results[i].isFinal) {
-          finalSpoken += chunk;
-        } else {
-          interim += chunk;
-        }
-      }
-      setInterimTranscript((finalSpoken + " " + interim).trim());
-    };
-
-    recognition.onerror = (event) => {
-      recognitionRef.current = null;
-      setCoreState("idle");
-      setInterimTranscript("");
-      if (event.error !== "no-speech" && event.error !== "aborted") {
-        pushToast({
-          title: "Voice recognition error",
-          description: event.error === "not-allowed" ? "Please allow microphone access in your browser." : event.error,
-          variant: "warning",
-        });
-      }
-    };
-
-    recognition.onend = () => {
-      recognitionRef.current = null;
-      const transcript = finalSpoken.trim();
-      setInterimTranscript("");
-      if (transcript) {
-        void sendCommand(transcript);
-      } else {
-        setCoreState((prev) => (prev === "listening" ? "idle" : prev));
-      }
-    };
-
-    recognitionRef.current = recognition;
-    setCoreState("listening");
-    setInterimTranscript("");
-    try {
-      recognition.start();
-    } catch {
-      setCoreState("idle");
-      return;
-    }
-    // SpeechRecognition exposes no audio stream, so open a parallel mic stream just for the level meter.
-    if (typeof navigator.mediaDevices?.getUserMedia === "function") {
-      navigator.mediaDevices
-        .getUserMedia({ audio: true })
-        .then((stream) => {
-          if (recognitionRef.current !== recognition) {
-            stream.getTracks().forEach((tr) => tr.stop());
-            return;
-          }
-          meterMicStream(stream, true);
-        })
-        .catch(() => {});
-    }
-  }, [getAudioCtx, meterMicStream, pushToast, sendCommand, speechLang]);
-
-  const startListeningRef = useRef(startListening);
-  startListeningRef.current = startListening;
-
-  const handleOrbClick = () => {
-    if (coreState === "listening") {
-      stopListening();
-    } else if (coreState === "speaking") {
-      stopJarvisSpeech();
-      setCoreState("idle");
-    } else if (coreState === "idle") {
-      startListening();
-    }
-  };
-
-  const toggleQuickVoiceMode = async () => {
-    if (!voiceState) return;
-    const nextMode = voiceState.prefs.mode === "off" ? (voiceState.entitled ? "platform" : "browser") : "off";
-    const nextPrefs = { ...voiceState.prefs, mode: nextMode as "off" | "browser" | "platform" | "byok", autoSpeak: true };
-    const res = await fetch("/api/jarvis/voice", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prefs: nextPrefs }),
-    });
-    if (res.ok) {
-      const updated = (await res.json()) as VoiceEntitlementState;
-      setVoiceState(updated);
-      if (nextMode === "off") stopJarvisSpeech();
-    }
-  };
-
-  const workingCount = agents.filter((a) => a.status === "working").length;
-  const stuckAgents = agents.filter((a) => a.status === "stuck");
-  const pendingApprovals = approvals.filter((a) => a.status === "pending");
-  const redApprovals = pendingApprovals.filter((a) => a.risk === "red").length;
-  const openQuestions = questions.filter((q) => q.status === "open");
-  const activeAlerts = alerts.filter((a) => !a.resolved);
-  // Only show today's spend when every agent's cost is reported by the server.
-  const todayCost =
-    agents.length > 0 && agents.every((a) => a.costTodayUsd !== null)
-      ? agents.reduce((sum, a) => sum + (a.costTodayUsd ?? 0), 0)
-      : null;
-  const todayTokenPct = Math.min(100, Math.round((company.todayTokens / Math.max(1, company.todayTokenLimit)) * 100));
 
   return (
-    <div className="jarvis-hud relative overflow-clip rounded-3xl border border-cyan-500/20 bg-slate-50 dark:bg-[#050a16] text-slate-800 dark:text-slate-100 shadow-[0_0_80px_rgba(6,182,212,0.12)] animate-fade-in">
-      {/* Subtle Futuristic HUD Grid & Radial Reactor Glow */}
-      <div
-        className="pointer-events-none absolute inset-0 opacity-[0.18]"
-        style={{
-          backgroundImage:
-            "linear-gradient(to right, rgba(34,211,238,0.16) 1px, transparent 1px), linear-gradient(to bottom, rgba(34,211,238,0.16) 1px, transparent 1px)",
-          backgroundSize: "36px 36px",
-        }}
-      />
-      <div className="pointer-events-none absolute -top-28 left-1/3 h-80 w-80 rounded-full bg-cyan-500/15 blur-[120px]" />
-      <div className="pointer-events-none absolute -bottom-24 right-1/4 h-72 w-72 rounded-full bg-indigo-600/15 blur-[120px]" />
-
-      <div className="relative z-10 p-4 sm:p-6 space-y-5">
-        {/* ── TOP HUD COMMAND BAR ── */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-cyan-500/20 pb-4">
-          <div className="flex items-center gap-3.5">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-cyan-400/40 bg-cyan-500/10 shadow-[0_0_24px_rgba(34,211,238,0.3)]">
-              <Sparkles className="h-5 w-5 text-cyan-700 dark:text-cyan-300" />
-            </div>
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h1 className="font-mono text-lg sm:text-xl font-bold tracking-wider text-cyan-950 dark:text-cyan-50">
-                  J.A.R.V.I.S. <span className="text-cyan-600 dark:text-cyan-400">//</span> EXECUTIVE AI CORE
-                </h1>
-                {hydratedFromServer ? (
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                    WORKSPACE SYNCED
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/30 bg-amber-500/15 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-amber-700 dark:text-amber-300">
-                    <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
-                    LOADING WORKSPACE
-                  </span>
-                )}
-              </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Autonomous CEO Agent for <span className="text-cyan-800 dark:text-cyan-200 font-medium">{company.name}</span> · Two-Way Voice · Real Tool Execution
+    <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_300px] xl:grid-cols-[minmax(0,1fr)_330px]">
+      {/* ── CHAT ── */}
+      <section
+        aria-label="Jarvis chat"
+        className="jarvis-hud relative flex h-[calc(100dvh-9.5rem)] min-h-[440px] min-w-0 flex-col overflow-clip rounded-2xl border border-cyan-500/25 bg-white dark:bg-[#060c1a] text-slate-800 dark:text-slate-100 shadow-[0_0_60px_rgba(6,182,212,0.10)] sm:h-[calc(100dvh-10.5rem)] lg:h-[calc(100dvh-11.5rem)]"
+      >
+        {/* Header */}
+        <header className="flex items-center justify-between gap-2 border-b border-cyan-500/15 px-3 py-2.5 sm:px-4">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <button
+              type="button"
+              onClick={handleMic}
+              aria-label={coreState === "listening" ? "Stop listening" : "Talk to Jarvis"}
+              className={`relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border transition-colors ${
+                coreState === "listening"
+                  ? "border-emerald-400/60 bg-emerald-500/15"
+                  : coreState === "thinking"
+                  ? "border-amber-400/50 bg-amber-500/10"
+                  : coreState === "speaking"
+                  ? "border-sky-400/60 bg-sky-500/15"
+                  : "border-cyan-400/40 bg-cyan-500/10"
+              }`}
+            >
+              <Sparkles className={`h-5 w-5 ${coreState === "thinking" ? "animate-pulse text-amber-600 dark:text-amber-300" : "text-cyan-700 dark:text-cyan-300"}`} />
+              <span
+                className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-white dark:border-[#060c1a] ${
+                  coreState === "listening" ? "bg-emerald-500 animate-pulse" : coreState === "thinking" ? "bg-amber-500 animate-pulse" : coreState === "speaking" ? "bg-sky-500 animate-pulse" : "bg-emerald-500"
+                }`}
+              />
+            </button>
+            <div className="min-w-0">
+              <h1 className="truncate text-sm font-bold text-cyan-950 dark:text-cyan-50 sm:text-base">Jarvis</h1>
+              <p className="truncate text-[11px] text-slate-500 dark:text-slate-400" aria-live="polite">
+                AI CEO · {company.name} · <span className={coreState !== "idle" ? "font-medium text-cyan-700 dark:text-cyan-300" : ""}>{statusText}</span>
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Speech Recognition Language */}
-            <select
-              value={speechLang}
-              onChange={(e) => void saveListenLang(e.target.value)}
-              aria-label="Language Jarvis listens in"
-              title="Language Jarvis listens in"
-              className="h-8 rounded-lg border border-cyan-500/25 bg-white dark:bg-[#0b1326] px-2.5 font-mono text-[11px] text-cyan-800 dark:text-cyan-200 focus:border-cyan-400 focus:outline-none"
+          <div className="flex shrink-0 items-center gap-1">
+            <IconToggle
+              active={voiceOn}
+              onClick={() => void toggleVoice()}
+              label={voiceOn ? `Jarvis speaks replies (${voiceLabel}). Tap to mute.` : "Replies are text only. Tap to turn voice on."}
             >
-              {LISTEN_LANGUAGES.map((l) => (
-                <option key={l.lang} value={l.lang}>
-                  Mic: {l.label}
-                </option>
-              ))}
-            </select>
-
-            {/* Hands-Free Loop Toggle */}
-            <button
-              type="button"
-              onClick={() => setHandsFree((v) => !v)}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 font-mono text-[11px] transition-all ${
-                handsFree
-                  ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-800 dark:text-emerald-200 shadow-[0_0_16px_rgba(16,185,129,0.25)]"
-                  : "border-cyan-500/25 bg-white dark:bg-[#0b1326] text-slate-600 dark:text-slate-300 hover:border-cyan-400/50"
-              }`}
-              title="Automatically re-open mic after Jarvis finishes speaking"
+              {voiceOn ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+            </IconToggle>
+            <IconToggle
+              active={handsFree}
+              onClick={() => {
+                unlockJarvisAudio();
+                setHandsFree((v) => !v);
+                pushToast({
+                  title: handsFree ? "Hands-free off" : "Hands-free on",
+                  description: handsFree ? "" : "After Jarvis speaks, the mic opens again automatically.",
+                  variant: "success",
+                });
+              }}
+              label={handsFree ? "Hands-free is on: the mic reopens after Jarvis speaks" : "Hands-free conversation"}
             >
-              <Radio className="h-3.5 w-3.5" />
-              Hands-Free: {handsFree ? "ON" : "OFF"}
-            </button>
-
-            {/* Voice Output Quick Toggle */}
-            <button
-              type="button"
-              onClick={() => void toggleQuickVoiceMode()}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 font-mono text-[11px] font-medium transition-all ${
-                voiceState?.prefs.mode && voiceState.prefs.mode !== "off"
-                  ? "border-cyan-400/50 bg-cyan-500/20 text-cyan-900 dark:text-cyan-100 shadow-[0_0_16px_rgba(34,211,238,0.25)]"
-                  : "border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0b1326] text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-              }`}
-            >
-              {voiceState?.prefs.mode && voiceState.prefs.mode !== "off" ? (
-                <>
-                  <Volume2 className="h-3.5 w-3.5 text-cyan-700 dark:text-cyan-300" />
-                  Voice: {voiceState.prefs.mode === "platform" ? "Neural" : voiceState.prefs.mode === "browser" ? "Device" : voiceState.prefs.provider}
-                </>
-              ) : (
-                <>
-                  <VolumeX className="h-3.5 w-3.5" /> Text Only
-                </>
+              <Radio className="h-4 w-4" />
+            </IconToggle>
+            <IconToggle active={false} onClick={() => setOverviewOpen(true)} label="Company overview" className="lg:hidden">
+              <Activity className="h-4 w-4" />
+            </IconToggle>
+            <div className="relative" data-popover>
+              <IconToggle active={menuOpen} onClick={() => setMenuOpen((v) => !v)} label="Jarvis settings">
+                <MoreVertical className="h-4 w-4" />
+              </IconToggle>
+              {menuOpen && (
+                <div role="menu" className="absolute right-0 top-11 z-30 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-xl">
+                  <label className="block px-2.5 py-2 text-[11px] font-medium text-muted-foreground">
+                    I speak in
+                    <select
+                      value={speechLang}
+                      onChange={(e) => void saveListenLang(e.target.value)}
+                      className="mt-1 h-9 w-full rounded-lg border border-border bg-background px-2 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                    >
+                      {LISTEN_LANGUAGES.map((l) => (
+                        <option key={l.lang} value={l.lang}>
+                          {l.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <MenuItem icon={Settings} onClick={() => { setMenuOpen(false); setVoiceModalOpen(true); }}>
+                    Voice &amp; language <span className="ml-auto text-[10px] text-muted-foreground">{voiceLabel}</span>
+                  </MenuItem>
+                  <MenuItem icon={Brain} onClick={() => { setMenuOpen(false); setMemoryOpen(true); }}>
+                    Memory <span className="ml-auto text-[10px] text-muted-foreground">{memories.length} notes</span>
+                  </MenuItem>
+                  <MenuItem icon={Zap} href="/app/jarvis/protocols">Manage protocols</MenuItem>
+                  <MenuItem icon={MessageSquareMore} href="/app/discord">
+                    {company.discordConnected ? `Discord: ${company.discordServer || "linked"}` : "Link Discord"}
+                  </MenuItem>
+                  <div className="my-1 border-t border-border" />
+                  <MenuItem icon={RefreshCw} onClick={() => { setMenuOpen(false); void refreshWorkspaceLive(); }}>Refresh company data</MenuItem>
+                  {voice.engine === "server" && (
+                    <MenuItem
+                      icon={Mic}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        voice.resetEngine();
+                        pushToast({ title: "Voice engine reset", description: "Jarvis will try your browser's built-in speech recognition first again.", variant: "success" });
+                      }}
+                    >
+                      Use browser speech recognition
+                    </MenuItem>
+                  )}
+                  <MenuItem icon={Eraser} onClick={() => void clearConversation()}>New conversation</MenuItem>
+                </div>
               )}
-            </button>
-
-            {/* Long-term memory */}
-            <button
-              type="button"
-              onClick={() => setMemoryOpen(true)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-cyan-500/25 bg-white dark:bg-[#0b1326] px-2.5 font-mono text-[11px] text-cyan-800 dark:text-cyan-200 hover:border-cyan-400/60 hover:bg-cyan-500/10 transition-colors"
-              title="What Jarvis remembers about you across logins"
-            >
-              <Brain className="h-3.5 w-3.5" /> Memory ({memories.length})
-            </button>
-
-            {/* Voice Settings Modal */}
-            <button
-              type="button"
-              onClick={() => setVoiceModalOpen(true)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-cyan-500/25 bg-white dark:bg-[#0b1326] px-2.5 font-mono text-[11px] text-cyan-800 dark:text-cyan-200 hover:border-cyan-400/60 hover:bg-cyan-500/10 transition-colors"
-            >
-              <Settings className="h-3.5 w-3.5" /> Voice &amp; Language
-            </button>
-
-            <Link
-              href="/app/discord"
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-indigo-400/30 bg-indigo-500/15 px-2.5 font-mono text-[11px] text-indigo-800 dark:text-indigo-200 hover:bg-indigo-500/25 transition-colors"
-            >
-              <MessageSquareMore className="h-3.5 w-3.5" />
-              {company.discordConnected ? company.discordServer || "Discord" : "Link Discord"}
-            </Link>
+            </div>
           </div>
+        </header>
+
+        {/* Transcript */}
+        <div
+          ref={scrollRef}
+          onScroll={onTranscriptScroll}
+          className={`relative flex-1 space-y-4 overflow-y-auto overscroll-contain px-3 py-4 sm:px-5 ${dragOver ? "ring-2 ring-inset ring-cyan-400/60" : ""}`}
+          onDragOver={(e) => {
+            if (e.dataTransfer.types.includes("Files")) {
+              e.preventDefault();
+              setDragOver(true);
+            }
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOver(false);
+            const files = Array.from(e.dataTransfer.files ?? []);
+            if (files.length) void uploadFiles(files);
+          }}
+        >
+          {dragOver && (
+            <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-cyan-500/10 text-sm font-medium text-cyan-900 dark:text-cyan-100">
+              Drop files to share with Jarvis
+            </div>
+          )}
+          {!historyLoaded && (
+            <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading your conversation…
+            </div>
+          )}
+
+          {historyLoaded && messages.length === 0 && !thinking && (
+            <div className="mx-auto flex max-w-lg flex-col items-center gap-3 py-6 text-center">
+              <JarvisOrb state={coreState} audioLevel={audioLevel} onClick={handleMic} micSupported={voice.supported} compact />
+              <p className="text-sm font-semibold text-cyan-950 dark:text-cyan-50">How can I help run {company.name} today?</p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Talk or type in English, Urdu or any language. Share screenshots, PDFs or documents with 📎. I can audit agents, assign tasks, hold meetings and issue directives.
+              </p>
+              {pinned.length > 0 && (
+                <div className="mt-1 grid w-full gap-2 sm:grid-cols-2">
+                  {pinned.slice(0, 4).map((p) => {
+                    const Icon = PROTOCOL_ICON_MAP[p.icon];
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => {
+                          unlockJarvisAudio();
+                          void sendCommand(p.command);
+                        }}
+                        className="flex items-center gap-2 rounded-xl border border-cyan-500/20 bg-slate-50 dark:bg-[#0b1428] px-3 py-2.5 text-left text-xs font-medium hover:border-cyan-400/60 hover:bg-cyan-500/10"
+                      >
+                        <Icon className="h-4 w-4 shrink-0 text-cyan-600 dark:text-cyan-400" />
+                        {p.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {messages.map((msg) => (
+            <MessageBubble
+              key={msg.id}
+              msg={msg}
+              copied={copiedId === msg.id}
+              onCopy={() => void copyMessage(msg.id, msg.text)}
+              onSpeak={() => {
+                unlockJarvisAudio();
+                void speakText(msg.spokenReply || msg.text, { force: true });
+              }}
+              onRetry={msg.failed ? () => {
+                const lastUser = [...messages].reverse().find((m) => m.sender === "user");
+                if (lastUser) {
+                  setInput("");
+                  void sendCommand(lastUser.text);
+                }
+              } : undefined}
+            />
+          ))}
+
+          {thinking && (
+            <div className="flex justify-start">
+              <div className="inline-flex items-center gap-2.5 rounded-2xl border border-amber-400/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Jarvis is working on it… (meetings and agent chats can take a minute)
+              </div>
+            </div>
+          )}
+
+          {showJump && (
+            <button
+              type="button"
+              onClick={() => scrollToBottom()}
+              className="sticky bottom-2 z-10 mx-auto flex w-fit items-center gap-1.5 rounded-full bg-cyan-500 px-3 py-1.5 text-xs font-bold text-slate-950 shadow-lg hover:bg-cyan-400"
+            >
+              <ArrowDown className="h-3.5 w-3.5" /> New messages
+            </button>
+          )}
         </div>
 
-        {/* ── 3-COLUMN HOLOGRAPHIC COMMAND DECK ── */}
-        <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
-          {/* ── LEFT COLUMN: ARC REACTOR CORE + PROTOCOLS + FLEET RADAR ── */}
-          <div className="xl:col-span-3 space-y-4">
-            {/* Arc Reactor Orb Card */}
-            <div className="rounded-2xl border border-cyan-500/25 bg-white/90 dark:bg-[#081022]/90 p-4 backdrop-blur-md">
-              <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-widest text-cyan-600 dark:text-cyan-400/80">
-                <span>Neural Voice Core</span>
-                <span>{micSupported ? "MIC READY" : "TEXT MODE"}</span>
+        {/* Composer */}
+        <div className="space-y-2 border-t border-cyan-500/15 bg-slate-50/80 dark:bg-[#070e1e] px-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] pt-2.5 sm:px-3.5">
+          {(voice.state !== "idle" || voice.interim) && (
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-400/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-200">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="flex h-4 items-end gap-0.5" aria-hidden>
+                  {[0.6, 1, 0.75, 0.9].map((w, i) => (
+                    <span key={i} className="w-1 rounded-full bg-emerald-500" style={{ height: `${Math.max(4, Math.round(16 * w * (0.3 + audioLevel)))}px` }} />
+                  ))}
+                </span>
+                <span className="truncate" dir="auto">
+                  {voice.interim || (voice.state === "listening" ? `Listening (${listenLabel})… speak now` : "Working…")}
+                </span>
               </div>
+              {voice.state === "listening" && (
+                <div className="flex shrink-0 gap-2">
+                  <button type="button" onClick={voice.cancel} className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300 hover:underline">
+                    Cancel
+                  </button>
+                  <button type="button" onClick={voice.stop} className="rounded-md bg-emerald-600 px-2 py-0.5 text-[11px] font-semibold text-white hover:bg-emerald-500">
+                    Done
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
-              <JarvisOrb
-                state={coreState}
-                audioLevel={audioLevel}
-                onClick={handleOrbClick}
-                micSupported={micSupported}
-              />
-
-              <div className="mt-2 grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={handleOrbClick}
-                  className={`flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 font-mono text-[11px] font-semibold transition-all ${
-                    coreState === "listening"
-                      ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-800 dark:text-emerald-200"
-                      : coreState === "speaking"
-                      ? "border-rose-400/50 bg-rose-500/20 text-rose-800 dark:text-rose-200"
-                      : "border-cyan-400/40 bg-cyan-500/15 text-cyan-900 dark:text-cyan-100 hover:bg-cyan-500/25"
+          {pending.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {pending.map((p) => (
+                <div
+                  key={p.localId}
+                  className={`relative flex items-center gap-2 rounded-lg border px-2 py-1.5 text-[11px] ${
+                    p.status === "error" ? "border-rose-400/40 bg-rose-500/10 text-rose-800 dark:text-rose-200" : "border-cyan-500/30 bg-white dark:bg-[#0c1730] text-cyan-900 dark:text-cyan-100"
                   }`}
+                  title={p.error || p.name}
                 >
-                  {coreState === "listening" ? (
-                    <>
-                      <Square className="h-3 w-3 fill-current" /> Stop Mic
-                    </>
-                  ) : coreState === "speaking" ? (
-                    <>
-                      <Square className="h-3 w-3 fill-current" /> Mute Now
-                    </>
+                  {p.previewUrl ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={p.previewUrl} alt={p.name} className="h-9 w-9 rounded object-cover" />
+                  ) : p.kind === "image" ? (
+                    <ImageIcon className="h-4 w-4" />
                   ) : (
-                    <>
-                      <Mic className="h-3.5 w-3.5" /> Speak
-                    </>
+                    <FileText className="h-4 w-4" />
                   )}
-                </button>
+                  <span className="max-w-[140px] truncate">{p.name}</span>
+                  {p.status === "uploading" && <Loader2 className="h-3 w-3 animate-spin" />}
+                  {p.status === "error" && <XCircle className="h-3 w-3" />}
+                  <button type="button" onClick={() => removePending(p.localId)} className="rounded p-0.5 hover:bg-black/5 dark:hover:bg-white/10" aria-label={`Remove ${p.name}`}>
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Protocols: pinned quick buttons + menu with all */}
+          {messages.length > 0 && (
+            <div className="flex items-center gap-1.5">
+              <div className="relative" data-popover>
                 <button
                   type="button"
-                  onClick={() => void sendCommand("Give me a full executive briefing")}
-                  disabled={coreState === "thinking"}
-                  className="flex items-center justify-center gap-1.5 rounded-xl border border-indigo-400/35 bg-indigo-500/15 px-3 py-2 font-mono text-[11px] font-semibold text-indigo-800 dark:text-indigo-200 hover:bg-indigo-500/25 transition-colors disabled:opacity-50"
+                  onClick={() => setProtocolMenuOpen((v) => !v)}
+                  aria-expanded={protocolMenuOpen}
+                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2.5 text-[11px] font-semibold text-cyan-800 dark:text-cyan-200 hover:bg-cyan-500/20"
                 >
-                  <Zap className="h-3.5 w-3.5" /> Briefing
+                  <Zap className="h-3.5 w-3.5" /> Protocols
                 </button>
-              </div>
-            </div>
-
-            {/* Executive Protocols */}
-            <div className="rounded-2xl border border-cyan-500/20 bg-white/85 dark:bg-[#081022]/85 p-4 backdrop-blur-md space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-[10px] font-semibold uppercase tracking-widest text-cyan-600 dark:text-cyan-400">
-                  Executive Protocols
-                </span>
-                <Terminal className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-400/70" />
-              </div>
-              <div className="grid grid-cols-1 gap-1.5">
-                {EXECUTIVE_PROTOCOLS.map((proto) => {
-                  const Icon = proto.icon;
-                  return (
-                    <button
-                      key={proto.label}
-                      type="button"
-                      onClick={() => void sendCommand(proto.command)}
-                      disabled={coreState === "thinking"}
-                      className="flex items-center justify-between rounded-xl border border-cyan-500/15 bg-white/80 dark:bg-[#0c162d]/80 px-3 py-2 text-left text-xs text-slate-700 dark:text-slate-200 hover:border-cyan-400/50 hover:bg-cyan-500/10 transition-all disabled:opacity-50"
-                    >
-                      <span className="flex items-center gap-2 font-medium">
-                        <Icon className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-400" />
-                        {proto.label}
-                      </span>
-                      <ArrowRight className="h-3 w-3 text-cyan-500/70" />
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Live Fleet Radar */}
-            <div className="rounded-2xl border border-cyan-500/20 bg-white/85 dark:bg-[#081022]/85 p-4 backdrop-blur-md space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-[10px] font-semibold uppercase tracking-widest text-cyan-600 dark:text-cyan-400">
-                  Fleet Radar ({workingCount}/{agents.length})
-                </span>
-                <Link href="/app/agents" className="font-mono text-[10px] text-cyan-700 dark:text-cyan-300 hover:underline">
-                  ALL →
-                </Link>
-              </div>
-              <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
-                {agents.slice(0, 6).map((ag) => (
-                  <div
-                    key={ag.id}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 dark:border-slate-800/80 bg-slate-50 dark:bg-[#0b1428] px-2.5 py-1.5 text-[11px]"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className={`h-2 w-2 shrink-0 rounded-full ${
-                          ag.status === "working"
-                            ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]"
-                            : ag.status === "stuck"
-                            ? "bg-rose-500 animate-pulse shadow-[0_0_8px_rgba(244,63,94,0.8)]"
-                            : "bg-slate-500"
-                        }`}
-                      />
-                      <span className="truncate font-medium text-slate-700 dark:text-slate-200">{ag.name}</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void sendCommand(
-                          ag.status === "stopped" ? `Resume ${ag.name}` : `Pause ${ag.name}`
-                        )
-                      }
-                      className="shrink-0 rounded-md border border-cyan-500/20 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[9px] text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/25"
-                      title={ag.status === "stopped" ? `Resume ${ag.name}` : `Pause ${ag.name}`}
-                    >
-                      {ag.status === "stopped" ? (
-                        <span className="inline-flex items-center gap-0.5">
-                          <Play className="h-2.5 w-2.5" /> WAKE
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-0.5">
-                          <Pause className="h-2.5 w-2.5" /> PAUSE
-                        </span>
-                      )}
-                    </button>
+                {protocolMenuOpen && (
+                  <div className="absolute bottom-9 left-0 z-30 max-h-[50dvh] w-72 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-xl">
+                    {protocols.length === 0 && <p className="px-2.5 py-2 text-xs text-muted-foreground">No protocols yet.</p>}
+                    {protocols.map((p) => {
+                      const Icon = PROTOCOL_ICON_MAP[p.icon];
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          disabled={thinking}
+                          onClick={() => {
+                            unlockJarvisAudio();
+                            void sendCommand(p.command);
+                          }}
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs hover:bg-accent disabled:opacity-50"
+                        >
+                          <Icon className="h-3.5 w-3.5 shrink-0 text-cyan-600 dark:text-cyan-400" />
+                          <span className="truncate">{p.label}</span>
+                        </button>
+                      );
+                    })}
+                    <div className="my-1 border-t border-border" />
+                    <Link href="/app/jarvis/protocols" className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-cyan-700 dark:text-cyan-300 hover:bg-accent">
+                      <Plus className="h-3.5 w-3.5" /> Add or edit protocols
+                    </Link>
                   </div>
+                )}
+              </div>
+              <div className="flex min-w-0 gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {pinned.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    disabled={thinking}
+                    onClick={() => {
+                      unlockJarvisAudio();
+                      void sendCommand(p.command);
+                    }}
+                    className="h-7 shrink-0 rounded-full border border-cyan-500/20 bg-white dark:bg-[#0c1730] px-2.5 text-[11px] text-cyan-800 dark:text-cyan-200/90 hover:border-cyan-400/60 hover:bg-cyan-500/10 disabled:opacity-50"
+                  >
+                    {p.label}
+                  </button>
                 ))}
               </div>
             </div>
-          </div>
+          )}
 
-          {/* ── CENTER COLUMN: J.A.R.V.I.S. NEURAL TERMINAL & VOICE COMMAND DOCK ── */}
-          <div className="xl:col-span-6 flex flex-col rounded-2xl border border-cyan-500/25 bg-white/90 dark:bg-[#081022]/90 backdrop-blur-md min-h-[640px] max-h-[780px] overflow-hidden">
-            {/* Terminal Header */}
-            <div className="flex items-center justify-between border-b border-cyan-500/20 bg-slate-50/80 dark:bg-[#0b152c]/80 px-4 py-3">
-              <div className="flex items-center gap-2">
-                <span className="h-2 w-2 rounded-full bg-cyan-400 animate-pulse" />
-                <span className="font-mono text-xs font-semibold tracking-wider text-cyan-900 dark:text-cyan-100">
-                  NEURAL COMMAND TRANSCRIPT
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="rounded-md border border-cyan-500/20 bg-cyan-500/10 px-2 py-0.5 font-mono text-[10px] text-cyan-700 dark:text-cyan-300">
-                  CEO TOOLS ENABLED
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void clearConversation()}
-                  className="rounded-md p-1 text-slate-500 dark:text-slate-400 hover:bg-cyan-500/10 hover:text-cyan-700 dark:hover:text-cyan-300"
-                  title="New conversation"
-                >
-                  <Eraser className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void refreshWorkspaceLive()}
-                  className="rounded-md p-1 text-slate-500 dark:text-slate-400 hover:bg-cyan-500/10 hover:text-cyan-700 dark:hover:text-cyan-300"
-                  title="Refresh workspace data"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
-
-            {/* Conversation Stream */}
-            <div
-              ref={scrollRef}
-              onScroll={onTranscriptScroll}
-              className={`relative flex-1 overflow-y-auto overscroll-contain p-4 sm:p-5 space-y-4 ${dragOver ? "ring-2 ring-inset ring-cyan-400/60" : ""}`}
-              onDragOver={(e) => {
-                if (e.dataTransfer.types.includes("Files")) {
-                  e.preventDefault();
-                  setDragOver(true);
-                }
-              }}
-              onDragLeave={() => setDragOver(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDragOver(false);
-                const files = Array.from(e.dataTransfer.files ?? []);
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              unlockJarvisAudio();
+              void sendCommand(input);
+            }}
+            className="flex items-end gap-1.5 sm:gap-2"
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept="image/png,image/jpeg,image/webp,image/gif,application/pdf,.docx,.txt,.md,.csv,.json,.log,.html,.css,.js,.ts,.tsx,.py,.sql,.yaml,.yml,.xml"
+              className="hidden"
+              onChange={(e) => {
+                const files = Array.from(e.target.files ?? []);
+                e.target.value = "";
                 if (files.length) void uploadFiles(files);
               }}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              aria-label="Share files, PDFs or screenshots"
+              title="Share files, PDFs or screenshots"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-cyan-500/25 bg-white dark:bg-[#0c162d] text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/10"
             >
-              {dragOver && (
-                <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-cyan-500/10 font-mono text-xs text-cyan-900 dark:text-cyan-100">
-                  Drop files to share with Jarvis
-                </div>
-              )}
-              {!historyLoaded && (
-                <div className="flex items-center gap-2 font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading your conversation…
-                </div>
-              )}
-              {historyLoaded && messages.length === 0 && coreState !== "thinking" && (
-                <div className="flex h-full flex-col items-center justify-center gap-2 py-16 text-center">
-                  <Sparkles className="h-6 w-6 text-cyan-600 dark:text-cyan-400/70" />
-                  <p className="font-mono text-xs text-cyan-900 dark:text-cyan-100">No messages yet.</p>
-                  <p className="max-w-xs text-[11px] text-slate-500 dark:text-slate-400">
-                    Talk or type to your AI CEO. Share screenshots, PDFs or documents with the 📎 button, by pasting, or by dragging them here. Jarvis can audit agents, assign tasks, hold meetings and issue directives.
-                  </p>
-                </div>
-              )}
-              {messages.map((msg) => (
-                <div
-                  key={msg.id}
-                  className={`flex ${msg.sender === "user" ? "justify-end" : "justify-start"}`}
-                >
-                  <div
-                    className={`max-w-[88%] rounded-2xl px-4 py-3 text-xs leading-relaxed space-y-2 ${
-                      msg.sender === "user"
-                        ? "border border-cyan-400/40 bg-gradient-to-br from-cyan-600/35 to-blue-700/35 text-cyan-950 dark:text-cyan-50 shadow-[0_0_24px_rgba(34,211,238,0.12)]"
-                        : "border border-cyan-500/20 bg-slate-50/95 dark:bg-[#0c1730]/95 text-slate-800 dark:text-slate-100"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-4 font-mono text-[10px]">
-                      <span
-                        className={`font-bold tracking-wider ${
-                          msg.sender === "user" ? "text-cyan-800 dark:text-cyan-200" : "text-cyan-600 dark:text-cyan-400"
-                        }`}
-                      >
-                        {msg.sender === "user" ? "COMMANDER (YOU)" : "J.A.R.V.I.S. // CEO"}
-                      </span>
-                      <div className="flex items-center gap-2 text-slate-500 dark:text-slate-400">
-                        <button
-                          type="button"
-                          onClick={() => void copyMessage(msg.id, msg.text)}
-                          className="inline-flex items-center rounded px-1 py-0.5 text-slate-500 dark:text-slate-400 hover:bg-cyan-500/15 hover:text-cyan-700 dark:hover:text-cyan-300"
-                          title="Copy message"
-                        >
-                          {copiedId === msg.id ? <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                        </button>
-                        {msg.sender === "jarvis" && (
-                          <button
-                            type="button"
-                            onClick={() => void speakText(msg.spokenReply || msg.text, false, true)}
-                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/15"
-                            title="Replay Jarvis voice"
-                          >
-                            <Volume2 className="h-3 w-3" /> Speak
-                          </button>
-                        )}
-                        <span>{formatRelativeTime(msg.timestamp)}</span>
-                      </div>
-                    </div>
+              <Paperclip className="h-5 w-5" />
+            </button>
 
-                    {/* Executed Tool Action Pills */}
-                    {msg.executedActions && msg.executedActions.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5 pt-0.5">
-                        {msg.executedActions.map((act, i) => (
-                          <div
-                            key={`${msg.id}-act-${i}`}
-                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 font-mono text-[10px] ${
-                              act.status === "success"
-                                ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-800 dark:text-emerald-200"
-                                : act.status === "blocked"
-                                ? "border-rose-400/40 bg-rose-500/15 text-rose-800 dark:text-rose-200"
-                                : "border-cyan-400/30 bg-cyan-500/10 text-cyan-800 dark:text-cyan-200"
-                            }`}
-                          >
-                            {act.status === "success" ? (
-                              <CheckCircle2 className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-                            ) : act.status === "blocked" ? (
-                              <XCircle className="h-3 w-3 text-rose-600 dark:text-rose-400" />
-                            ) : (
-                              <Terminal className="h-3 w-3 text-cyan-600 dark:text-cyan-400" />
-                            )}
-                            <span className="font-semibold">{act.label}</span>
-                            <span className="opacity-70">· {act.detail}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-
-                    {msg.attachments && msg.attachments.length > 0 && (
-                      <div className="flex flex-wrap gap-2">
-                        {msg.attachments.map((att) =>
-                          att.kind === "image" ? (
-                            <a key={att.id} href={`/api/jarvis/attachments/${att.id}`} target="_blank" rel="noreferrer" title={att.name}>
-                              {/* eslint-disable-next-line @next/next/no-img-element */}
-                              <img
-                                src={`/api/jarvis/attachments/${att.id}`}
-                                alt={att.name}
-                                className="h-24 max-w-[180px] rounded-lg border border-cyan-500/30 object-cover"
-                              />
-                            </a>
-                          ) : (
-                            <a
-                              key={att.id}
-                              href={`/api/jarvis/attachments/${att.id}`}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 font-mono text-[10px] text-cyan-900 dark:text-cyan-100 hover:bg-cyan-500/20"
-                            >
-                              <FileText className="h-3.5 w-3.5" /> {att.name}
-                            </a>
-                          )
-                        )}
-                      </div>
-                    )}
-
-                    <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-slate-800 dark:text-slate-100" dir="auto">
-                      {msg.text}
-                    </p>
-
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                      {msg.actionLink && msg.actionLink.href.startsWith("/app/jarvis?tab=") ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const t = msg.actionLink!.href.split("tab=")[1] ?? "meetings";
-                            window.history.replaceState(null, "", `/app/jarvis?tab=${t}`);
-                            setTabParam(null);
-                            setTimeout(() => setTabParam(t), 0);
-                            setCcRefresh((n) => n + 1);
-                          }}
-                          className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-cyan-700 dark:text-cyan-300 hover:text-cyan-800 dark:hover:text-cyan-200 hover:underline"
-                        >
-                          {msg.actionLink.label} <ArrowRight className="h-3 w-3" />
-                        </button>
-                      ) : msg.actionLink ? (
-                        <Link
-                          href={msg.actionLink.href}
-                          className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-cyan-700 dark:text-cyan-300 hover:text-cyan-800 dark:hover:text-cyan-200 hover:underline"
-                        >
-                          {msg.actionLink.label} <ArrowRight className="h-3 w-3" />
-                        </Link>
-                      ) : (
-                        <span />
-                      )}
-
-                      {msg.telemetry && (
-                        <span className="font-mono text-[9px] text-slate-500">
-                          {msg.telemetry.model} · {msg.telemetry.runtimeMs}ms ·{" "}
-                          {msg.telemetry.inputTokens + msg.telemetry.outputTokens} tok
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              ))}
-
-              {coreState === "thinking" && (
-                <div className="flex justify-start">
-                  <div className="inline-flex items-center gap-2.5 rounded-2xl border border-amber-400/30 bg-amber-500/10 px-4 py-2.5 font-mono text-xs text-amber-800 dark:text-amber-200">
-                    <Cpu className="h-4 w-4 animate-spin text-amber-600 dark:text-amber-400" />
-                    {pending.length === 0 ? "Jarvis is working on it (meetings and agent chats can take a minute)..." : "Processing..."}
-                  </div>
-                </div>
-              )}
-
-              <div ref={endRef} />
-              {showJump && (
-                <button
-                  type="button"
-                  onClick={() => scrollTranscriptToBottom()}
-                  className="sticky bottom-2 z-10 mx-auto flex w-fit items-center gap-1.5 rounded-full border border-cyan-400/50 bg-cyan-500 px-3 py-1.5 font-mono text-[11px] font-bold text-slate-950 shadow-lg hover:bg-cyan-400"
-                >
-                  <ArrowDown className="h-3.5 w-3.5" /> New messages
-                </button>
-              )}
-            </div>
-
-            {/* Bottom Voice & Command Dock */}
-            <div className="border-t border-cyan-500/20 bg-slate-50 dark:bg-[#070e1e] p-3.5 space-y-2.5">
-              {/* Live Voice Interim Transcript Bar */}
-              {(coreState === "listening" || interimTranscript) && (
-                <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-400/40 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-800 dark:text-emerald-200">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400 animate-ping" />
-                    <span className="truncate font-mono">
-                      {interimTranscript || "Listening... speak your command to Jarvis"}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={stopListening}
-                    className="shrink-0 font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-300 hover:underline"
-                  >
-                    STOP
-                  </button>
-                </div>
-              )}
-
-              {/* Pending attachments */}
-              {pending.length > 0 && (
-                <div className="flex flex-wrap gap-2">
-                  {pending.map((p) => (
-                    <div
-                      key={p.localId}
-                      className={`relative flex items-center gap-2 rounded-lg border px-2 py-1.5 font-mono text-[10px] ${
-                        p.status === "error" ? "border-rose-400/40 bg-rose-500/10 text-rose-800 dark:text-rose-200" : "border-cyan-500/30 bg-slate-50 dark:bg-[#0c1730] text-cyan-900 dark:text-cyan-100"
-                      }`}
-                      title={p.error || p.name}
-                    >
-                      {p.previewUrl ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img src={p.previewUrl} alt={p.name} className="h-9 w-9 rounded object-cover" />
-                      ) : p.kind === "image" ? (
-                        <ImageIcon className="h-4 w-4" />
-                      ) : (
-                        <FileText className="h-4 w-4" />
-                      )}
-                      <span className="max-w-[140px] truncate">{p.name}</span>
-                      {p.status === "uploading" && <Loader2 className="h-3 w-3 animate-spin" />}
-                      {p.status === "error" && <XCircle className="h-3 w-3" />}
-                      <button type="button" onClick={() => removePending(p.localId)} className="rounded p-0.5 hover:bg-white/10" title="Remove">
-                        <X className="h-3 w-3" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* Dynamic Suggested Follow-ups */}
-              <div className="flex flex-wrap gap-1.5">
-                {suggestedFollowups.map((chip) => (
-                  <button
-                    key={chip}
-                    type="button"
-                    onClick={() => void sendCommand(chip)}
-                    disabled={coreState === "thinking"}
-                    className="rounded-full border border-cyan-500/25 bg-slate-50 dark:bg-[#0c1730] px-3 py-1 text-[11px] text-cyan-800 dark:text-cyan-200/90 hover:border-cyan-400/60 hover:bg-cyan-500/15 transition-colors disabled:opacity-50"
-                  >
-                    {chip}
-                  </button>
-                ))}
-              </div>
-
-              {/* Command Form with Big Glowing Mic Button */}
-              <form
-                onSubmit={(e) => {
+            <textarea
+              ref={inputRef}
+              rows={1}
+              value={input}
+              onChange={(e) => {
+                setInput(e.target.value);
+                const el = e.currentTarget;
+                el.style.height = "auto";
+                el.style.height = `${Math.min(160, el.scrollHeight)}px`;
+              }}
+              onKeyDown={(e) => {
+                // Desktop: Enter sends, Shift+Enter = new line. Touch keyboards: Enter = new line, tap Send.
+                const touch = typeof window !== "undefined" && window.matchMedia?.("(pointer: coarse)").matches;
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !touch) {
                   e.preventDefault();
+                  unlockJarvisAudio();
                   void sendCommand(input);
-                }}
-                className="flex items-end gap-2"
+                }
+              }}
+              onPaste={(e) => {
+                const files = Array.from(e.clipboardData?.files ?? []);
+                if (files.length) {
+                  e.preventDefault();
+                  void uploadFiles(files);
+                }
+              }}
+              dir="auto"
+              placeholder="Message Jarvis…"
+              aria-label="Message Jarvis"
+              className="min-h-11 max-h-40 min-w-0 flex-1 resize-none rounded-xl border border-cyan-500/25 bg-white dark:bg-[#0c162d] px-3.5 py-2.5 text-base leading-6 text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400/40 sm:text-sm"
+            />
+
+            {input.trim() || pending.some((p) => p.status === "ready") ? (
+              <button
+                type="submit"
+                disabled={thinking}
+                aria-label="Send"
+                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-cyan-500 text-slate-950 shadow-[0_0_16px_rgba(34,211,238,0.35)] hover:bg-cyan-400 disabled:opacity-50 sm:w-auto sm:gap-1.5 sm:px-4 sm:text-xs sm:font-bold"
               >
-                <button
-                  type="button"
-                  onClick={handleOrbClick}
-                  title={coreState === "listening" ? "Stop listening" : "Speak to Jarvis"}
-                  className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition-all ${
-                    coreState === "listening"
-                      ? "border-emerald-400 bg-emerald-500/25 text-emerald-800 dark:text-emerald-200 shadow-[0_0_24px_rgba(16,185,129,0.5)] animate-pulse"
-                      : "border-cyan-400/40 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/25 hover:shadow-[0_0_18px_rgba(34,211,238,0.35)]"
-                  }`}
-                >
-                  {coreState === "listening" ? (
-                    <MicOff className="h-5 w-5" />
-                  ) : (
-                    <Mic className="h-5 w-5" />
-                  )}
-                </button>
-
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  accept="image/png,image/jpeg,image/webp,image/gif,application/pdf,.docx,.txt,.md,.csv,.json,.log,.html,.css,.js,.ts,.tsx,.py,.sql,.yaml,.yml,.xml"
-                  className="hidden"
-                  onChange={(e) => {
-                    const files = Array.from(e.target.files ?? []);
-                    e.target.value = "";
-                    if (files.length) void uploadFiles(files);
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  title="Share files, PDFs or screenshots with Jarvis"
-                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-cyan-500/30 bg-white dark:bg-[#0c162d] text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/15"
-                >
-                  <Paperclip className="h-5 w-5" />
-                </button>
-
-                <textarea
-                  ref={inputRef}
-                  rows={1}
-                  value={input}
-                  onChange={(e) => {
-                    setInput(e.target.value);
-                    const el = e.currentTarget;
-                    el.style.height = "auto";
-                    el.style.height = `${Math.min(160, el.scrollHeight)}px`;
-                  }}
-                  onKeyDown={(e) => {
-                    // Enter sends, Shift+Enter adds a new line (not while an IME is composing).
-                    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      if (coreState !== "thinking") {
-                        void sendCommand(input);
-                        e.currentTarget.style.height = "auto";
-                      }
-                    }
-                  }}
-                  onPaste={(e) => {
-                    const files = Array.from(e.clipboardData?.files ?? []);
-                    if (files.length) {
-                      e.preventDefault();
-                      void uploadFiles(files);
-                    }
-                  }}
-                  dir="auto"
-                  placeholder='Talk to your CEO, e.g. "Audit my team" or "Ali ko homepage ka task do" (Shift+Enter for a new line, paste screenshots here)'
-                  aria-label="Ask Jarvis CEO"
-                  className="min-h-11 max-h-40 flex-1 resize-none rounded-xl border border-cyan-500/25 bg-white dark:bg-[#0c162d] px-4 py-3 text-sm leading-5 text-slate-800 dark:text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400/40"
-                />
-
-                <Button
-                  type="submit"
-                  disabled={coreState === "thinking" || (!input.trim() && !pending.some((p) => p.status === "ready"))}
-                  className="h-11 rounded-xl bg-cyan-500 px-4 font-mono text-xs font-bold text-slate-950 hover:bg-cyan-400 shadow-[0_0_20px_rgba(34,211,238,0.35)]"
-                >
-                  <Send className="h-4 w-4" /> SEND
-                </Button>
-              </form>
-            </div>
-          </div>
-
-          {/* ── RIGHT COLUMN: LIVE TACTICAL HUD TELEMETRY ── */}
-          <div className="xl:col-span-3 space-y-4">
-            {/* 2x2 Neon KPI Matrix */}
-            <div className="grid grid-cols-2 gap-2.5">
-              <div className="rounded-2xl border border-cyan-500/20 bg-white/90 dark:bg-[#081022]/90 p-3.5">
-                <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                  <span>FLEET</span>
-                  <Bot className="h-3.5 w-3.5 text-cyan-600 dark:text-cyan-400" />
-                </div>
-                <p className="mt-1 font-mono text-xl font-bold text-cyan-950 dark:text-cyan-50">
-                  {workingCount}
-                  <span className="text-xs text-slate-500">/{agents.length}</span>
-                </p>
-                <p className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
-                  {stuckAgents.length} stuck · {departments.length} depts
-                </p>
-              </div>
-
-              <div className="rounded-2xl border border-rose-500/25 bg-white/90 dark:bg-[#081022]/90 p-3.5">
-                <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                  <span>APPROVALS</span>
-                  <ShieldCheck className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
-                </div>
-                <p className="mt-1 font-mono text-xl font-bold text-rose-900 dark:text-rose-100">{pendingApprovals.length}</p>
-                <p className="mt-0.5 text-[10px] text-rose-600 dark:text-rose-400">{redApprovals} Red 2FA</p>
-              </div>
-
-              <div className="rounded-2xl border border-cyan-500/20 bg-white/90 dark:bg-[#081022]/90 p-3.5">
-                <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                  <span>AI SPEND</span>
-                  <BarChart3 className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
-                </div>
-                <p className="mt-1 font-mono text-xl font-bold text-sky-900 dark:text-sky-100">{formatCurrency(todayCost)}</p>
-                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-cyan-400 to-blue-500"
-                    style={{ width: `${todayTokenPct}%` }}
-                  />
-                </div>
-              </div>
-
-              <div className="rounded-2xl border border-amber-500/20 bg-white/90 dark:bg-[#081022]/90 p-3.5">
-                <div className="flex items-center justify-between text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                  <span>QUESTIONS</span>
-                  <HelpCircle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-                </div>
-                <p className="mt-1 font-mono text-xl font-bold text-amber-900 dark:text-amber-100">{openQuestions.length}</p>
-                <p className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
-                  {formatTokens(company.todayTokens)} tok
-                </p>
-              </div>
-            </div>
-
-            {/* Priority Approvals Feed */}
-            <div className="rounded-2xl border border-cyan-500/20 bg-white/85 dark:bg-[#081022]/85 p-4 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-[10px] font-semibold uppercase tracking-widest text-rose-700 dark:text-rose-300 flex items-center gap-1.5">
-                  <ShieldCheck className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" /> Priority Approvals
-                </span>
-                <Link href="/app/approvals" className="font-mono text-[10px] text-cyan-700 dark:text-cyan-300 hover:underline">
-                  OPEN →
-                </Link>
-              </div>
-              <div className="space-y-1.5 text-xs">
-                {pendingApprovals.slice(0, 4).map((ap) => (
-                  <Link
-                    key={ap.id}
-                    href="/app/approvals"
-                    className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0b1428] px-3 py-2 hover:border-cyan-500/40 transition-colors"
-                  >
-                    <span className="truncate font-medium text-slate-700 dark:text-slate-200">{ap.title}</span>
-                    <Badge variant={ap.risk}>{ap.risk}</Badge>
-                  </Link>
-                ))}
-                {pendingApprovals.length === 0 && (
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">All approvals cleared.</p>
-                )}
-              </div>
-            </div>
-
-            {/* Stuck Agents & Active Alerts */}
-            <div className="rounded-2xl border border-amber-500/20 bg-white/85 dark:bg-[#081022]/85 p-4 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-[10px] font-semibold uppercase tracking-widest text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
-                  <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" /> Tactical Alerts
-                </span>
-                <Link href="/app/alerts" className="font-mono text-[10px] text-cyan-700 dark:text-cyan-300 hover:underline">
-                  ALL →
-                </Link>
-              </div>
-              <div className="space-y-2 text-xs">
-                {stuckAgents.map((ag) => (
-                  <div
-                    key={ag.id}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2"
-                  >
-                    <div className="min-w-0">
-                      <p className="truncate font-semibold text-rose-800 dark:text-rose-200">{ag.name}</p>
-                      <p className="truncate text-[10px] text-rose-700 dark:text-rose-300/80">{ag.role} · Stuck</p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void sendCommand(`Pause ${ag.name}`)}
-                      className="shrink-0 rounded-lg border border-rose-400/40 bg-rose-500/20 px-2 py-1 font-mono text-[10px] font-semibold text-rose-900 dark:text-rose-100 hover:bg-rose-500/35"
-                    >
-                      PAUSE
-                    </button>
-                  </div>
-                ))}
-                {activeAlerts.slice(0, 2).map((al) => (
-                  <div
-                    key={al.id}
-                    className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0b1428] px-3 py-2"
-                  >
-                    <p className="font-medium text-slate-700 dark:text-slate-200 line-clamp-1">{al.title}</p>
-                    <p className="text-[10px] text-slate-500 dark:text-slate-400 line-clamp-1">{al.description}</p>
-                  </div>
-                ))}
-                {stuckAgents.length === 0 && activeAlerts.length === 0 && (
-                  <p className="text-[11px] text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
-                    <Activity className="h-3.5 w-3.5" /> Zero active incidents.
-                  </p>
-                )}
-              </div>
-            </div>
-
-            {/* Live Jarvis Action Log */}
-            {recentTools.length > 0 && (
-              <div className="rounded-2xl border border-cyan-500/20 bg-white/85 dark:bg-[#081022]/85 p-4 space-y-2">
-                <span className="font-mono text-[10px] font-semibold uppercase tracking-widest text-cyan-600 dark:text-cyan-400">
-                  Recent Tool Executions
-                </span>
-                <div className="space-y-1.5">
-                  {recentTools.slice(0, 4).map((t, i) => (
-                    <div
-                      key={i}
-                      className="rounded-lg border border-cyan-500/15 bg-slate-50 dark:bg-[#0b1428] px-2.5 py-1.5 font-mono text-[10px]"
-                    >
-                      <p className="text-cyan-800 dark:text-cyan-200 font-semibold">{t.label}</p>
-                      <p className="text-slate-500 dark:text-slate-400 truncate">{t.detail}</p>
-                    </div>
-                  ))}
-                </div>
-              </div>
+                <Send className="h-4 w-4" /> <span className="hidden sm:inline">Send</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleMic}
+                disabled={!voice.supported || voice.state === "transcribing" || thinking}
+                aria-label={coreState === "listening" ? "Stop listening" : speaking ? "Stop speaking" : "Speak to Jarvis"}
+                className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition-all disabled:opacity-50 ${
+                  coreState === "listening"
+                    ? "border-emerald-400 bg-emerald-500 text-white shadow-[0_0_20px_rgba(16,185,129,0.5)]"
+                    : speaking
+                    ? "border-sky-400 bg-sky-500/20 text-sky-700 dark:text-sky-200"
+                    : "border-cyan-400/40 bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/25"
+                }`}
+              >
+                {coreState === "listening" || speaking ? <Square className="h-4 w-4 fill-current" /> : voice.state === "transcribing" ? <Loader2 className="h-5 w-5 animate-spin" /> : <Mic className="h-5 w-5" />}
+              </button>
             )}
-          </div>
+          </form>
         </div>
+      </section>
 
-        <JarvisCommandCenter initialTab={ccTab} refreshKey={ccRefresh} />
-      </div>
+      {/* ── SIDE PANEL (desktop) ── */}
+      <aside className="hidden min-w-0 space-y-4 lg:block">
+        <div className="rounded-2xl border border-cyan-500/20 bg-white dark:bg-[#081022] p-3 text-slate-800 dark:text-slate-100">
+          <JarvisOrb state={coreState} audioLevel={audioLevel} onClick={handleMic} micSupported={voice.supported} compact />
+          <p className="mt-1 text-center text-[11px] text-slate-500 dark:text-slate-400">
+            Mic: {listenLabel} · {voiceLabel}
+            {voice.engine === "server" ? " · server voice-to-text" : ""}
+          </p>
+        </div>
+        {overview}
+      </aside>
 
+      {/* ── Mobile overview ── */}
+      <Dialog open={overviewOpen} onClose={() => setOverviewOpen(false)} title="Company overview" description={`What Jarvis sees across ${company.name} right now.`}>
+        <div className="max-h-[70dvh] overflow-y-auto">{overview}</div>
+      </Dialog>
+
+      {/* ── Memory ── */}
       <Dialog
         open={memoryOpen}
         onClose={() => setMemoryOpen(false)}
@@ -1647,7 +1058,7 @@ export default function JarvisPage() {
               maxLength={500}
               dir="auto"
               placeholder="Add a note, e.g. Always reply in Roman Urdu"
-              className="h-9 flex-1 rounded-lg border border-border bg-background px-3 text-xs focus:outline-none focus:ring-1 focus:ring-primary"
+              className="h-10 min-w-0 flex-1 rounded-lg border border-border bg-background px-3 text-base sm:text-xs focus:outline-none focus:ring-1 focus:ring-primary"
             />
             <Button type="submit" size="sm" disabled={memoryDraft.trim().length < 3}>
               <Plus className="h-3.5 w-3.5" /> Add
@@ -1671,7 +1082,7 @@ export default function JarvisPage() {
                   type="button"
                   onClick={() => void deleteMemory(m.id)}
                   className="shrink-0 rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                  title="Forget this"
+                  aria-label="Forget this"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
@@ -1692,8 +1103,328 @@ export default function JarvisPage() {
         open={voiceModalOpen}
         onClose={() => setVoiceModalOpen(false)}
         entitlement={voiceState}
-        onUpdated={(next) => setVoiceState(next)}
+        onUpdated={(next) => {
+          setVoiceState(next);
+          if (next.prefs.listenLang) setSpeechLang(next.prefs.listenLang);
+        }}
       />
     </div>
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+function IconToggle({
+  active,
+  onClick,
+  label,
+  children,
+  className = "",
+}: {
+  active: boolean;
+  onClick: () => void;
+  label: string;
+  children: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      aria-label={label}
+      aria-pressed={active}
+      title={label}
+      className={`flex h-9 w-9 items-center justify-center rounded-lg border transition-colors ${
+        active
+          ? "border-cyan-400/50 bg-cyan-500/15 text-cyan-800 dark:text-cyan-200"
+          : "border-transparent text-slate-500 dark:text-slate-400 hover:border-cyan-500/30 hover:bg-cyan-500/10 hover:text-cyan-800 dark:hover:text-cyan-200"
+      } ${className}`}
+    >
+      {children}
+    </button>
+  );
+}
+
+function MenuItem({
+  icon: Icon,
+  onClick,
+  href,
+  children,
+}: {
+  icon: typeof Settings;
+  onClick?: () => void;
+  href?: string;
+  children: React.ReactNode;
+}) {
+  const cls = "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs hover:bg-accent";
+  if (href) {
+    return (
+      <Link href={href} role="menuitem" className={cls}>
+        <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+        {children}
+      </Link>
+    );
+  }
+  return (
+    <button type="button" role="menuitem" onClick={onClick} className={cls}>
+      <Icon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+      {children}
+    </button>
+  );
+}
+
+function MessageBubble({
+  msg,
+  copied,
+  onCopy,
+  onSpeak,
+  onRetry,
+}: {
+  msg: RichJarvisMessage;
+  copied: boolean;
+  onCopy: () => void;
+  onSpeak: () => void;
+  onRetry?: () => void;
+}) {
+  const mine = msg.sender === "user";
+  const href = msg.actionLink ? normalizeHref(msg.actionLink.href) : null;
+  return (
+    <div className={`flex ${mine ? "justify-end" : "justify-start"}`}>
+      <div
+        className={`group max-w-[92%] space-y-2 rounded-2xl px-3.5 py-2.5 sm:max-w-[80%] ${
+          mine
+            ? "rounded-br-md bg-cyan-600 text-white dark:bg-cyan-700"
+            : msg.failed
+            ? "rounded-bl-md border border-rose-400/40 bg-rose-500/10 text-rose-900 dark:text-rose-100"
+            : "rounded-bl-md border border-cyan-500/15 bg-slate-50 dark:bg-[#0c1730] text-slate-800 dark:text-slate-100"
+        }`}
+      >
+        {msg.executedActions && msg.executedActions.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {msg.executedActions.map((act, i) => (
+              <span
+                key={`${msg.id}-act-${i}`}
+                title={act.detail}
+                className={`inline-flex max-w-full items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] ${
+                  act.status === "success"
+                    ? "border-emerald-400/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200"
+                    : act.status === "blocked"
+                    ? "border-rose-400/40 bg-rose-500/10 text-rose-800 dark:text-rose-200"
+                    : "border-cyan-400/30 bg-cyan-500/10 text-cyan-800 dark:text-cyan-200"
+                }`}
+              >
+                {act.status === "success" ? <CheckCircle2 className="h-3 w-3 shrink-0" /> : act.status === "blocked" ? <XCircle className="h-3 w-3 shrink-0" /> : <Terminal className="h-3 w-3 shrink-0" />}
+                <span className="truncate font-semibold">{act.label}</span>
+              </span>
+            ))}
+          </div>
+        )}
+
+        {msg.attachments && msg.attachments.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {msg.attachments.map((att) =>
+              att.kind === "image" ? (
+                <a key={att.id} href={`/api/jarvis/attachments/${att.id}`} target="_blank" rel="noreferrer" title={att.name}>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src={`/api/jarvis/attachments/${att.id}`} alt={att.name} className="h-24 max-w-[180px] rounded-lg border border-white/30 object-cover" />
+                </a>
+              ) : (
+                <a
+                  key={att.id}
+                  href={`/api/jarvis/attachments/${att.id}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className={`inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] ${mine ? "border-white/30 bg-white/10" : "border-cyan-500/30 bg-cyan-500/10"}`}
+                >
+                  <FileText className="h-3.5 w-3.5 shrink-0" /> <span className="truncate">{att.name}</span>
+                </a>
+              )
+            )}
+          </div>
+        )}
+
+        <p className="whitespace-pre-wrap break-words text-[14px] leading-relaxed" dir="auto">
+          {msg.text}
+        </p>
+
+        {href && msg.actionLink && (
+          <Link href={href} className="inline-flex items-center gap-1 text-xs font-semibold text-cyan-700 dark:text-cyan-300 hover:underline">
+            {msg.actionLink.label} <ArrowRight className="h-3 w-3" />
+          </Link>
+        )}
+
+        <div className={`flex items-center gap-1 text-[10px] ${mine ? "justify-end text-white/75" : "text-slate-500 dark:text-slate-400"}`}>
+          <span>{formatRelativeTime(msg.timestamp)}</span>
+          {msg.telemetry && <span className="hidden sm:inline">· {msg.telemetry.model}</span>}
+          <button type="button" onClick={onCopy} aria-label="Copy message" className="ml-1 rounded p-1 hover:bg-black/10 dark:hover:bg-white/10">
+            {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+          </button>
+          {!mine && !msg.failed && (
+            <button type="button" onClick={onSpeak} className="inline-flex items-center gap-1 rounded px-1.5 py-1 font-medium text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/15">
+              <Volume2 className="h-3 w-3" /> Speak
+            </button>
+          )}
+          {onRetry && (
+            <button type="button" onClick={onRetry} className="inline-flex items-center gap-1 rounded px-1.5 py-1 font-medium hover:bg-rose-500/15">
+              <RefreshCw className="h-3 w-3" /> Retry
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+type StoreState = ReturnType<typeof useWorkspaceStore.getState>;
+
+function JarvisOverview({
+  companyName,
+  agents,
+  departmentsCount,
+  approvals,
+  questions,
+  alerts,
+  todayTokens,
+  todayTokenLimit,
+  busy,
+  onCommand,
+}: {
+  companyName: string;
+  agents: StoreState["agents"];
+  departmentsCount: number;
+  approvals: StoreState["approvals"];
+  questions: StoreState["questions"];
+  alerts: StoreState["alerts"];
+  todayTokens: number;
+  todayTokenLimit: number;
+  busy: boolean;
+  onCommand: (command: string) => void;
+}) {
+  const working = agents.filter((a) => a.status === "working").length;
+  const stuck = agents.filter((a) => a.status === "stuck");
+  const pendingApprovals = approvals.filter((a) => a.status === "pending");
+  const red = pendingApprovals.filter((a) => a.risk === "red").length;
+  const openQuestions = questions.filter((q) => q.status === "open");
+  const activeAlerts = alerts.filter((a) => !a.resolved);
+  const todayCost = agents.length > 0 && agents.every((a) => a.costTodayUsd !== null) ? agents.reduce((s, a) => s + (a.costTodayUsd ?? 0), 0) : null;
+  const tokenPct = Math.min(100, Math.round((todayTokens / Math.max(1, todayTokenLimit)) * 100));
+  const card = "rounded-2xl border border-cyan-500/20 bg-white dark:bg-[#081022] p-3.5 text-slate-800 dark:text-slate-100";
+
+  return (
+    <div className="space-y-4" aria-label={`${companyName} overview`}>
+      <div className="grid grid-cols-2 gap-2.5">
+        <Kpi href="/app/agents" label="Agents working" icon={Bot} value={`${working}/${agents.length}`} sub={`${stuck.length} stuck · ${departmentsCount} depts`} />
+        <Kpi href="/app/approvals" label="Approvals" icon={ShieldCheck} value={String(pendingApprovals.length)} sub={red ? `${red} high risk` : "none high risk"} tone={red ? "rose" : undefined} />
+        <Kpi href="/app/usage" label="AI spend today" icon={BarChart3} value={formatCurrency(todayCost)} sub={`${tokenPct}% of token limit`} />
+        <Kpi href="/app/questions" label="Questions" icon={HelpCircle} value={String(openQuestions.length)} sub={`${formatTokens(todayTokens)} tokens`} />
+      </div>
+
+      <div className={card}>
+        <div className="mb-2 flex items-center justify-between">
+          <p className="text-xs font-semibold">Needs attention</p>
+          <Link href="/app/alerts" className="text-[11px] text-cyan-700 dark:text-cyan-300 hover:underline">All alerts</Link>
+        </div>
+        <div className="space-y-1.5 text-xs">
+          {stuck.map((ag) => (
+            <div key={ag.id} className="flex items-center justify-between gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5">
+              <div className="min-w-0">
+                <p className="truncate font-semibold text-rose-800 dark:text-rose-200">{ag.name}</p>
+                <p className="truncate text-[10px] text-rose-700 dark:text-rose-300/80">{ag.role} · stuck</p>
+              </div>
+              <button type="button" disabled={busy} onClick={() => onCommand(`Why is ${ag.name} stuck? Fix it or pause ${ag.name}.`)} className="shrink-0 rounded-md bg-rose-600 px-2 py-1 text-[10px] font-semibold text-white hover:bg-rose-500 disabled:opacity-50">
+                Ask Jarvis
+              </button>
+            </div>
+          ))}
+          {pendingApprovals.slice(0, 3).map((ap) => (
+            <Link key={ap.id} href="/app/approvals" className="flex items-center justify-between gap-2 rounded-lg border border-border px-2.5 py-1.5 hover:border-cyan-500/40">
+              <span className="truncate">{ap.title}</span>
+              <Badge variant={ap.risk}>{ap.risk}</Badge>
+            </Link>
+          ))}
+          {activeAlerts.slice(0, 2).map((al) => (
+            <div key={al.id} className="rounded-lg border border-border px-2.5 py-1.5">
+              <p className="line-clamp-1 font-medium">{al.title}</p>
+              <p className="line-clamp-1 text-[10px] text-slate-500 dark:text-slate-400">{al.description}</p>
+            </div>
+          ))}
+          {stuck.length === 0 && pendingApprovals.length === 0 && activeAlerts.length === 0 && (
+            <p className="flex items-center gap-1.5 text-emerald-700 dark:text-emerald-300">
+              <CheckCircle2 className="h-3.5 w-3.5" /> All clear.
+            </p>
+          )}
+        </div>
+      </div>
+
+      <div className={card}>
+        <div className="mb-2 flex items-center justify-between">
+          <p className="text-xs font-semibold">Team</p>
+          <Link href="/app/agents" className="text-[11px] text-cyan-700 dark:text-cyan-300 hover:underline">All agents</Link>
+        </div>
+        <div className="max-h-56 space-y-1 overflow-y-auto">
+          {agents.length === 0 && <p className="text-xs text-slate-500">No agents yet. Ask Jarvis to hire your first team.</p>}
+          {agents.map((ag) => (
+            <div key={ag.id} className="flex items-center justify-between gap-2 rounded-lg px-1.5 py-1 text-xs hover:bg-slate-50 dark:hover:bg-[#0b1428]">
+              <Link href={`/app/agents/${ag.id}`} className="flex min-w-0 items-center gap-2">
+                <span className={`h-2 w-2 shrink-0 rounded-full ${ag.status === "working" ? "bg-emerald-500" : ag.status === "stuck" ? "bg-rose-500 animate-pulse" : ag.status === "idle" ? "bg-amber-500" : "bg-slate-400"}`} />
+                <span className="truncate">{ag.name}</span>
+                <span className="hidden truncate text-[10px] text-slate-500 xl:inline">{ag.role}</span>
+              </Link>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => onCommand(ag.status === "stopped" ? `Resume ${ag.name}` : `Pause ${ag.name}`)}
+                aria-label={ag.status === "stopped" ? `Resume ${ag.name}` : `Pause ${ag.name}`}
+                className="shrink-0 rounded-md p-1 text-slate-500 hover:bg-cyan-500/10 hover:text-cyan-700 dark:hover:text-cyan-300 disabled:opacity-50"
+              >
+                {ag.status === "stopped" ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+              </button>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-3 gap-2 text-center text-[11px]">
+        <Link href="/app/jarvis/meetings" className="rounded-xl border border-cyan-500/20 bg-white dark:bg-[#081022] px-2 py-2 hover:border-cyan-400/60">
+          Meetings
+        </Link>
+        <Link href="/app/jarvis/directives" className="rounded-xl border border-cyan-500/20 bg-white dark:bg-[#081022] px-2 py-2 hover:border-cyan-400/60">
+          Directives
+        </Link>
+        <Link href="/app/jarvis/comms" className="rounded-xl border border-cyan-500/20 bg-white dark:bg-[#081022] px-2 py-2 hover:border-cyan-400/60">
+          Comms
+        </Link>
+      </div>
+    </div>
+  );
+}
+
+function Kpi({
+  href,
+  label,
+  icon: Icon,
+  value,
+  sub,
+  tone,
+}: {
+  href: string;
+  label: string;
+  icon: typeof Bot;
+  value: string;
+  sub: string;
+  tone?: "rose";
+}) {
+  return (
+    <Link
+      href={href}
+      className={`rounded-2xl border bg-white dark:bg-[#081022] p-3 text-slate-800 dark:text-slate-100 transition-colors hover:border-cyan-400/60 ${tone === "rose" ? "border-rose-500/30" : "border-cyan-500/20"}`}
+    >
+      <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400">
+        <span className="truncate">{label}</span>
+        <Icon className={`h-3.5 w-3.5 shrink-0 ${tone === "rose" ? "text-rose-600 dark:text-rose-400" : "text-cyan-600 dark:text-cyan-400"}`} />
+      </div>
+      <p className="mt-1 text-lg font-bold">{value}</p>
+      <p className="truncate text-[10px] text-slate-500 dark:text-slate-400">{sub}</p>
+    </Link>
   );
 }

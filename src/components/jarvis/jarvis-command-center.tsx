@@ -62,13 +62,30 @@ const statusColor: Record<Meeting["status"], string> = {
   cancelled: "text-slate-500 dark:text-slate-400 border-slate-300 dark:border-slate-600 bg-slate-200/40 dark:bg-slate-800/40",
 };
 
-export function JarvisCommandCenter({ initialTab = "meetings", refreshKey = 0 }: { initialTab?: CommandCenterTab; refreshKey?: number }) {
+const TAB_INFO: Record<CommandCenterTab, { title: string; description: string; icon: typeof Users }> = {
+  meetings: {
+    title: "Meetings",
+    description: "Jarvis chairs meetings between your agents, writes the minutes and turns action items into tasks. You can also just ask Jarvis in chat.",
+    icon: Users,
+  },
+  directives: {
+    title: "CEO Directives",
+    description: "Standing orders every targeted agent follows in chats, meetings and coding work.",
+    icon: Gavel,
+  },
+  comms: {
+    title: "Agent Comms",
+    description: "Messages between you, Jarvis and your agents, including agent-to-agent coordination.",
+    icon: MessagesSquare,
+  },
+};
+
+export function JarvisCommandCenter({ tab, refreshKey = 0 }: { tab: CommandCenterTab; refreshKey?: number }) {
   const agents = useWorkspaceStore((s) => s.agents);
   const departments = useWorkspaceStore((s) => s.departments);
   const pushToast = useWorkspaceStore((s) => s.pushToast);
   const refreshWorkspaceLive = useWorkspaceStore((s) => s.refreshWorkspaceLive);
 
-  const [tab, setTab] = useState<CommandCenterTab>(initialTab);
   const [data, setData] = useState<{ meetings: Meeting[]; directives: Directive[]; messages: AgentMsg[] } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [openMeeting, setOpenMeeting] = useState<string | null>(null);
@@ -86,8 +103,6 @@ export function JarvisCommandCenter({ initialTab = "meetings", refreshKey = 0 }:
   // Direct message form
   const [msgAgent, setMsgAgent] = useState("");
   const [msgText, setMsgText] = useState("");
-
-  useEffect(() => setTab(initialTab), [initialTab]);
 
   const load = useCallback(async () => {
     const res = await fetch("/api/jarvis/ceo");
@@ -135,37 +150,18 @@ export function JarvisCommandCenter({ initialTab = "meetings", refreshKey = 0 }:
       ? departments.find((x) => x.id === d.targetId)?.name ?? d.targetId
       : agentName(d.targetId ?? "");
 
-  const tabs: { id: CommandCenterTab; label: string; icon: typeof Users }[] = [
-    { id: "meetings", label: "Meetings", icon: Users },
-    { id: "directives", label: "CEO Directives", icon: Gavel },
-    { id: "comms", label: "Agent Comms", icon: MessagesSquare },
-  ];
+  const info = TAB_INFO[tab];
+  const HeaderIcon = info.icon;
 
   return (
-    <div id="jarvis-command-center" className="rounded-2xl border border-cyan-500/25 bg-white/90 dark:bg-[#081022]/90 p-4 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <p className="font-mono text-xs font-bold tracking-wider text-cyan-900 dark:text-cyan-100">JARVIS COMMAND CENTER</p>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">
-            Jarvis runs your company: meetings between agents, standing orders every agent follows, and agent-to-agent communication. You can also just ask Jarvis in chat.
-          </p>
+    <div id="jarvis-command-center" className="rounded-2xl border border-cyan-500/25 bg-white/90 dark:bg-[#081022]/90 p-4 sm:p-5 space-y-4 text-slate-800 dark:text-slate-100">
+      <div className="flex items-start gap-3">
+        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-cyan-400/40 bg-cyan-500/10">
+          <HeaderIcon className="h-5 w-5 text-cyan-700 dark:text-cyan-300" />
         </div>
-        <div className="flex gap-1.5">
-          {tabs.map((t) => {
-            const Icon = t.icon;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setTab(t.id)}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 font-mono text-[11px] ${
-                  tab === t.id ? "border-cyan-400/60 bg-cyan-500/20 text-cyan-900 dark:text-cyan-100" : "border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" /> {t.label}
-              </button>
-            );
-          })}
+        <div className="min-w-0">
+          <h1 className="text-base font-bold text-cyan-950 dark:text-cyan-50">{info.title}</h1>
+          <p className="text-xs text-slate-500 dark:text-slate-400">{info.description}</p>
         </div>
       </div>
 

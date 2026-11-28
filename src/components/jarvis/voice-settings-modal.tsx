@@ -95,85 +95,170 @@ function speakInBrowser(text: string, lang: string, rate: number): Promise<boole
     voices.find((v) => v.lang.replace("_", "-") === lang) ?? voices.find((v) => v.lang.toLowerCase().startsWith(base)) ?? null;
   // Long replies are spoken sentence by sentence: some browsers cut utterances off after ~15s.
   const chunks = text.match(/[^.!?۔؟\n]+[.!?۔؟]?/g)?.map((c) => c.trim()).filter(Boolean) ?? [text];
+  const gen = speechGeneration;
   return new Promise((resolve) => {
     let i = 0;
     const next = () => {
+      if (gen !== speechGeneration) return resolve(false);
       if (i >= chunks.length) return resolve(true);
-      const u = new SpeechSynthesisUtterance(chunks[i++]);
+      const chunk = chunks[i++];
+      const u = new SpeechSynthesisUtterance(chunk);
       u.lang = voice?.lang ?? lang;
       if (voice) u.voice = voice;
       u.rate = rate;
-      u.onend = next;
-      u.onerror = () => resolve(i > 1);
+      // Some browsers never fire onend (known Chrome/iOS bugs); a watchdog keeps Jarvis from hanging.
+      let settled = false;
+      const watchdog = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          next();
+        }
+      }, 4000 + chunk.length * 110);
+      u.onend = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(watchdog);
+        next();
+      };
+      u.onerror = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(watchdog);
+        resolve(i > 1);
+      };
       synth.speak(u);
     };
     next();
   });
 }
 
-let activeJarvisAudio: HTMLAudioElement | null = null;
-let jarvisAudioListener: ((el: HTMLAudioElement) => void) | null = null;
-
 /**
- * Registers a callback invoked with each Jarvis speech <audio> element right before playback,
- * so the UI can attach a Web Audio AnalyserNode for a real output level meter.
+ * One shared <audio> element for all Jarvis speech. Mobile browsers (iPhone Safari above all) only
+ * let a page play sound from an element that was first started inside a tap. The reply audio arrives
+ * seconds after the tap (after the model and the voice service answer), so a fresh `new Audio()` would
+ * be blocked. `unlockJarvisAudio()` is called on every tap that can lead to speech (send, mic, speak)
+ * and primes this element with a silent clip; later replies reuse it and are allowed to play.
  */
-export function setJarvisAudioListener(cb: ((el: HTMLAudioElement) => void) | null): void {
-  jarvisAudioListener = cb;
+let sharedAudio: HTMLAudioElement | null = null;
+let audioUnlocked = false;
+let speechGeneration = 0;
+let resolveActive: ((r: { played: boolean; provider?: string; note?: string }) => void) | null = null;
+const SILENT_WAV =
+  "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
+
+function getSharedAudio(): HTMLAudioElement | null {
+  if (typeof window === "undefined") return null;
+  if (!sharedAudio) {
+    sharedAudio = new Audio();
+    sharedAudio.preload = "auto";
+    sharedAudio.setAttribute("playsinline", "true");
+  }
+  return sharedAudio;
 }
 
+/** Call synchronously inside a user gesture (click/tap) so later, delayed speech is allowed to play. */
+export function unlockJarvisAudio(): void {
+  const el = getSharedAudio();
+  if (!el || audioUnlocked) return;
+  try {
+    el.muted = true;
+    el.src = SILENT_WAV;
+    const p = el.play();
+    if (p && typeof p.then === "function") {
+      p.then(() => {
+        audioUnlocked = true;
+        el.pause();
+        el.muted = false;
+      }).catch(() => {
+        el.muted = false;
+      });
+    }
+  } catch {
+    el.muted = false;
+  }
+  // Device voices (speechSynthesis) need the same priming on iOS.
+  try {
+    if ("speechSynthesis" in window && !window.speechSynthesis.speaking) {
+      const u = new SpeechSynthesisUtterance(" ");
+      u.volume = 0;
+      window.speechSynthesis.speak(u);
+    }
+  } catch {}
+}
+
+/** Kept for API compatibility; output metering now uses a synthetic level (no Web Audio routing). */
+export function setJarvisAudioListener(_cb: ((el: HTMLAudioElement) => void) | null): void {}
+
 export function stopJarvisSpeech(): void {
-  if (activeJarvisAudio) {
+  speechGeneration++;
+  if (sharedAudio) {
     try {
-      activeJarvisAudio.pause();
-      activeJarvisAudio.currentTime = 0;
+      sharedAudio.pause();
     } catch {}
-    activeJarvisAudio = null;
   }
   if (typeof window !== "undefined" && "speechSynthesis" in window) {
     try {
       window.speechSynthesis.cancel();
     } catch {}
   }
+  if (resolveActive) {
+    const r = resolveActive;
+    resolveActive = null;
+    r({ played: false, note: "stopped" });
+  }
 }
 
 export async function playJarvisSpeech(
   text: string,
   overridePrefs?: Partial<JarvisVoicePrefs>
-): Promise<{ played: boolean; provider?: string; note?: string }> {
+): Promise<{ played: boolean; provider?: string; note?: string; blocked?: boolean }> {
   stopJarvisSpeech();
-  const res = await fetch("/api/jarvis/speak", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text, overridePrefs }),
-  });
+  const gen = speechGeneration;
+  let res: Response;
+  try {
+    res = await fetch("/api/jarvis/speak", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, overridePrefs }),
+    });
+  } catch {
+    return { played: false, note: "Network error while fetching the voice." };
+  }
+  // The user stopped or a newer reply started while the voice was being generated.
+  if (gen !== speechGeneration) return { played: false, note: "stopped" };
 
   const contentType = res.headers.get("content-type") || "";
   if (res.ok && contentType.includes("audio/")) {
     const blob = await res.blob();
+    if (gen !== speechGeneration) return { played: false, note: "stopped" };
     const url = URL.createObjectURL(blob);
-    const audio = new Audio(url);
-    activeJarvisAudio = audio;
-    try {
-      jarvisAudioListener?.(audio);
-    } catch {}
+    const audio = getSharedAudio()!;
     const provider = res.headers.get("x-voice-provider") || "audio";
     return await new Promise((resolve) => {
-      const cleanup = () => {
-        URL.revokeObjectURL(url);
-        if (activeJarvisAudio === audio) activeJarvisAudio = null;
+      let done = false;
+      const finish = (r: { played: boolean; provider?: string; note?: string; blocked?: boolean }) => {
+        if (done) return;
+        done = true;
+        audio.onended = null;
+        audio.onerror = null;
+        if (resolveActive === wrapped) resolveActive = null;
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        resolve(r);
       };
-      audio.onended = () => {
-        cleanup();
-        resolve({ played: true, provider });
-      };
-      audio.onerror = () => {
-        cleanup();
-        resolve({ played: false, provider });
-      };
-      audio.play().catch(() => {
-        cleanup();
-        resolve({ played: false, provider });
+      const wrapped = (r: { played: boolean; provider?: string; note?: string }) => finish(r);
+      resolveActive = wrapped;
+      audio.onended = () => finish({ played: true, provider });
+      audio.onerror = () => finish({ played: false, provider, note: "The browser could not play the voice audio." });
+      audio.muted = false;
+      audio.src = url;
+      audio.play().catch((err: unknown) => {
+        const blocked = (err as { name?: string })?.name === "NotAllowedError";
+        finish({
+          played: false,
+          provider,
+          blocked,
+          note: blocked ? "Your browser blocked sound. Tap Speak on the reply to hear it." : "The browser could not play the voice audio.",
+        });
       });
     });
   }
