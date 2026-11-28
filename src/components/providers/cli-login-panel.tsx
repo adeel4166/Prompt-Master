@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { CheckCircle2, Copy, ExternalLink, KeyRound, Loader2, LogIn, RefreshCw, ShieldCheck, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Copy, ExternalLink, KeyRound, Loader2, LogIn, RefreshCw, ShieldCheck, X } from "lucide-react";
 import { Button, Input } from "@/components/ui/primitives";
 
 export type CliProviderId = "anthropic" | "openai" | "google";
@@ -37,6 +37,7 @@ interface CliAuthResponse {
   pending?: PendingView | null;
   state?: string;
   connection?: CliLinkedConnection;
+  discontinued?: string | null;
 }
 
 const LABELS: Record<CliProviderId, { account: string; plan: string; codeHint: string }> = {
@@ -52,7 +53,7 @@ const LABELS: Record<CliProviderId, { account: string; plan: string; codeHint: s
   },
   google: {
     account: "Google account",
-    plan: "Google account (Gemini Code Assist)",
+    plan: "a Google account",
     codeHint: "After you approve, Google shows an authorization code. Copy it and paste it here.",
   },
 };
@@ -88,6 +89,7 @@ export function CliLoginPanel({
 }) {
   const label = LABELS[providerId];
   const [busy, setBusy] = useState<null | "check" | "start" | "code" | "token" | "verify">(null);
+  const [discontinued, setDiscontinued] = useState<string | null>(null);
   const [installed, setInstalled] = useState<boolean | null>(null);
   const [version, setVersion] = useState<string | null>(null);
   const [installCmd, setInstallCmd] = useState("");
@@ -104,6 +106,7 @@ export function CliLoginPanel({
   onLinkedRef.current = onLinked;
 
   const apply = useCallback((data: CliAuthResponse) => {
+    if (data.discontinued !== undefined) setDiscontinued(data.discontinued ?? null);
     if (data.installed !== undefined) setInstalled(Boolean(data.installed));
     if (data.version !== undefined) setVersion(data.version ?? null);
     if (data.installCmd) setInstallCmd(data.installCmd);
@@ -223,6 +226,23 @@ export function CliLoginPanel({
   };
 
   const waiting = pending && pending.state === "waiting_for_user";
+
+  if (discontinued) {
+    return (
+      <div className="space-y-3 text-xs">
+        <div className="flex items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-amber-800 dark:text-amber-200">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div className="space-y-1.5">
+            <p className="font-semibold">{providerName} CLI subscription sign-in is not available</p>
+            <p>{discontinued}</p>
+          </div>
+        </div>
+        <Button type="button" size="sm" variant="ghost" disabled={busy !== null} onClick={() => void check()}>
+          <RefreshCw className="h-3.5 w-3.5" /> Re-check
+        </Button>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-3 text-xs">

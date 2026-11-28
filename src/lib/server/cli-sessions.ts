@@ -35,6 +35,17 @@ export const CLI_LOGIN_COMMAND: Record<CliProvider, string> = {
   google: "gemini (Login with Google)",
 };
 
+/**
+ * CLI subscription sign-ins the upstream vendor has shut down. Google ended Gemini CLI "Login with Google"
+ * for personal accounts (free, Google AI Pro, Google AI Ultra) on 2026-06-18: the Code Assist backend answers
+ * every request with "This client is no longer supported for Gemini Code Assist for individuals".
+ * Gemini keeps working in Prompt Master through a Gemini API key (BYOK).
+ */
+export const CLI_DISCONTINUED: Partial<Record<CliProvider, string>> = {
+  google:
+    "Google has shut down Gemini CLI sign-in for personal Google accounts (free, Google AI Pro and Ultra), so a Google subscription can no longer be used here. Use the API Key (BYOK) tab instead: create a Gemini API key at https://aistudio.google.com/apikey and paste it there.",
+};
+
 /** Credential files (relative to the workspace CLI home) that make up a signed-in session. */
 const CRED_FILES: Record<CliProvider, string[]> = {
   anthropic: [],

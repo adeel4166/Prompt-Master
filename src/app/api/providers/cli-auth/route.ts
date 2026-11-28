@@ -10,6 +10,7 @@ import {
 import { detectCliBinary, getCliSpec } from "@/lib/server/provider-verify";
 import {
   CLI_BINARY,
+  CLI_DISCONTINUED,
   CLI_LOGIN_COMMAND,
   buildWorkspaceSessionMeta,
   cancelCliLogin,
@@ -22,6 +23,7 @@ import {
   startCliLogin,
   submitCliLoginCode,
   verifyWorkspaceCli,
+  wipeWorkspaceCliHome,
   type CliProvider,
 } from "@/lib/server/cli-sessions";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
@@ -94,6 +96,7 @@ export async function POST(request: Request) {
       subscriptionPlan: linked ? existing?.subscriptionPlan ?? null : null,
       supportsTokenPaste: provider === "anthropic",
       usesDeviceCode: provider === "openai",
+      discontinued: CLI_DISCONTINUED[provider] ?? null,
     };
 
     const fail = (error: string, httpStatus = 400, extra: Record<string, unknown> = {}) =>
@@ -144,6 +147,36 @@ export async function POST(request: Request) {
         },
       });
     };
+
+    // Vendor shut this CLI sign-in down: refuse new sign-ins, retire any stored session and its files.
+    const discontinued = CLI_DISCONTINUED[provider];
+    if (discontinued) {
+      cancelCliLogin(workspaceId, provider);
+      await wipeWorkspaceCliHome(workspaceId, provider);
+      if (linked && existing) {
+        await tenant.providers.upsert({
+          provider,
+          authMethod: "cli_oauth",
+          encryptedSecret: existing.encryptedSecret,
+          maskedPreview: existing.maskedPreview,
+          accountEmail: existing.accountEmail,
+          subscriptionPlan: existing.subscriptionPlan,
+          cliSessionStatus: "disconnected",
+          expiresAt: existing.expiresAt,
+        });
+      }
+      const discontinuedStatus = { ...status, linked: false, authenticated: false, accountEmail: null, subscriptionPlan: null };
+      if (action === "check" || action === "cancel") {
+        return NextResponse.json({
+          ok: true,
+          provider,
+          ...discontinuedStatus,
+          pending: null,
+          terminalOutput: `${PROVIDER_LABEL[provider]} CLI subscription sign-in is no longer available.\n${discontinued}`,
+        });
+      }
+      return NextResponse.json({ ok: false, provider, ...discontinuedStatus, pending: null, error: discontinued }, { status: 410 });
+    }
 
     if (action === "check") {
       const pending = getCliLoginView(workspaceId, provider);

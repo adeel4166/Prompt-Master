@@ -3,7 +3,7 @@ import OpenAI from "openai";
 import { GoogleGenAI } from "@google/genai";
 import type { AIAuthMethod, AIProviderId, ModelId } from "@/lib/types";
 import { decryptCliSessionMetadata, decryptSecret } from "./crypto";
-import { runWorkspaceCli } from "./cli-sessions";
+import { CLI_DISCONTINUED, runWorkspaceCli } from "./cli-sessions";
 import { redactSecrets } from "./policy-engine";
 import { getAgentProgressiveSkillIndex } from "./skills";
 import { withWorkspaceScope } from "./tenant-db";
@@ -291,6 +291,10 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
   } else {
     // CLI subscription runtime: runs the official CLI (`claude`, `codex`, `gemini`) headlessly with THIS
     // workspace's own signed-in session in its isolated CLI home. The server's own CLI login is never used.
+    const discontinued = provider === "anthropic" || provider === "openai" || provider === "google" ? CLI_DISCONTINUED[provider] : undefined;
+    if (discontinued) {
+      return await fail("CLI_SESSION_EXPIRED", discontinued);
+    }
     let cliMeta: ReturnType<typeof decryptCliSessionMetadata>;
     try {
       cliMeta = decryptCliSessionMetadata(conn.encryptedSecret, input.workspaceId);
