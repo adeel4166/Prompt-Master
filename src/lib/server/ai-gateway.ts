@@ -1,13 +1,9 @@
-import { spawn } from "child_process";
-import { HOST_CLI_AUTH_DISABLED_MESSAGE, hostCliAuthAllowed } from "./provider-verify";
-import fs from "fs/promises";
-import os from "os";
-import path from "path";
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 import { GoogleGenAI } from "@google/genai";
 import type { AIAuthMethod, AIProviderId, ModelId } from "@/lib/types";
 import { decryptCliSessionMetadata, decryptSecret } from "./crypto";
+import { runWorkspaceCli } from "./cli-sessions";
 import { redactSecrets } from "./policy-engine";
 import { getAgentProgressiveSkillIndex } from "./skills";
 import { withWorkspaceScope } from "./tenant-db";
@@ -113,106 +109,6 @@ function describeProviderError(err: unknown): string {
   const e = err as { status?: number; message?: string };
   const msg = redactSecrets(String(e?.message ?? err)).slice(0, 400);
   return e?.status ? `HTTP ${e.status}: ${msg}` : msg;
-}
-
-/** Minimal environment for CLI runtimes — never forward the server's own secrets. */
-function buildCliEnv(provider: AIProviderId): NodeJS.ProcessEnv {
-  const allow = [
-    "PATH",
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "LANG",
-    "LC_ALL",
-    "TERM",
-    "TMPDIR",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_CACHE_HOME",
-    "CLAUDE_CONFIG_DIR",
-    "CODEX_HOME",
-    "GEMINI_CLI_HOME",
-    "NODE_EXTRA_CA_CERTS",
-    "HTTPS_PROXY",
-    "HTTP_PROXY",
-    "NO_PROXY",
-  ];
-  const env: Record<string, string | undefined> = {};
-  for (const k of allow) if (process.env[k] !== undefined) env[k] = process.env[k];
-  if (provider === "google") {
-    env.GOOGLE_GENAI_USE_GCA = "true";
-    env.GEMINI_CLI_TRUST_WORKSPACE = "true";
-  }
-  return env as NodeJS.ProcessEnv;
-}
-
-async function runCli(
-  provider: AIProviderId,
-  prompt: string,
-  timeoutMs: number
-): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
-  const binary = provider === "google" ? "gemini" : provider === "openai" ? "codex" : "claude";
-  const args =
-    provider === "google"
-      ? ["-p", "Respond as instructed in the input above."]
-      : provider === "openai"
-      ? ["exec", "-"]
-      : ["-p"];
-
-  // Run in an empty scratch dir so the CLI can never touch the app's own working tree.
-  const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "pm-cli-"));
-  try {
-    return await new Promise((resolve) => {
-      let stdout = "";
-      let stderr = "";
-      let done = false;
-      const finish = (val: { ok: true; text: string } | { ok: false; error: string }) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        resolve(val);
-      };
-
-      const child = spawn(binary, args, {
-        cwd: scratch,
-        shell: process.platform === "win32",
-        stdio: ["pipe", "pipe", "pipe"],
-        env: buildCliEnv(provider),
-      });
-
-      const timer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {}
-        finish({ ok: false, error: `${binary} CLI timed out after ${Math.round(timeoutMs / 1000)}s.` });
-      }, timeoutMs);
-
-      child.stdout?.on("data", (d: Buffer) => {
-        stdout += d.toString("utf8");
-      });
-      child.stderr?.on("data", (d: Buffer) => {
-        stderr += d.toString("utf8");
-      });
-      child.on("error", (err) => finish({ ok: false, error: `Failed to start ${binary} CLI: ${err.message}` }));
-      child.on("close", (code) => {
-        const cleaned = stdout
-          .replace(/\x1B\[[0-9;]*[a-zA-Z]/g, "")
-          .replace(/^Loaded cached credentials\.?$/gm, "")
-          .trim();
-        if (code === 0 && cleaned.length > 0) {
-          finish({ ok: true, text: cleaned });
-        } else {
-          const detail = redactSecrets((stderr || cleaned || "no output").trim()).slice(0, 400);
-          finish({ ok: false, error: `${binary} CLI exited with code ${code}: ${detail}` });
-        }
-      });
-
-      child.stdin?.write(prompt);
-      child.stdin?.end();
-    });
-  } finally {
-    await fs.rm(scratch, { recursive: true, force: true }).catch(() => {});
-  }
 }
 
 /**
@@ -370,22 +266,38 @@ export async function executeModelCall(input: ModelCallInput): Promise<ModelCall
       await fail("PROVIDER_CALL_FAILED", `${provider} API call failed (${apiModel}): ${describeProviderError(err)}`);
     }
   } else {
-    // CLI OAuth Runtime Adapter — validates tenant-bound encrypted CLI session metadata
-    // and executes the real installed CLI (`gemini`, `claude`, `codex`) in headless prompt mode.
-    if (!hostCliAuthAllowed()) {
-      // The installed CLIs are logged in with the server operator's account; tenants must not use it.
-      await fail("PROVIDER_AUTH_MISMATCH", HOST_CLI_AUTH_DISABLED_MESSAGE);
+    // CLI subscription runtime: runs the official CLI (`claude`, `codex`, `gemini`) headlessly with THIS
+    // workspace's own signed-in session in its isolated CLI home. The server's own CLI login is never used.
+    let cliMeta: ReturnType<typeof decryptCliSessionMetadata>;
+    try {
+      cliMeta = decryptCliSessionMetadata(conn.encryptedSecret, input.workspaceId);
+    } catch {
+      return await fail("CLI_SESSION_EXPIRED", `Stored ${provider} CLI session could not be decrypted. Sign in again in Settings -> AI Providers.`);
     }
-    const cliMeta = decryptCliSessionMetadata(conn.encryptedSecret, input.workspaceId);
+    if (cliMeta.kind !== "workspace") {
+      await fail(
+        "CLI_SESSION_EXPIRED",
+        `The ${provider} CLI connection was linked to the server's own login, which is no longer allowed. Sign in with your own subscription in Settings -> AI Providers.`
+      );
+    }
     if (cliMeta.expires_at && Date.parse(cliMeta.expires_at) <= Date.now()) {
       await fail(
         "CLI_SESSION_EXPIRED",
-        `CLI OAuth session for ${provider} has expired. Refresh it in Settings -> Security.`
+        `CLI OAuth session for ${provider} has expired. Sign in again in Settings -> AI Providers.`
       );
     }
 
     const combinedPrompt = `${safeSystem}\n\nUser request:\n${safeUser}`;
-    const cli = await runCli(provider, combinedPrompt, input.cliTimeoutMs ?? 120_000);
+    const cli =
+      provider === "anthropic" || provider === "openai" || provider === "google"
+        ? await runWorkspaceCli({
+            workspaceId: input.workspaceId,
+            provider,
+            meta: cliMeta,
+            prompt: combinedPrompt,
+            timeoutMs: input.cliTimeoutMs ?? 120_000,
+          })
+        : ({ ok: false, error: `${provider} has no CLI runtime.` } as const);
     if (!cli.ok) {
       await fail("PROVIDER_CALL_FAILED", cli.error);
     } else {

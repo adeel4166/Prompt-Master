@@ -1,15 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
-import { computeCliBinaryHash, encryptCliSessionMetadata } from "@/lib/server/crypto";
-import {
-  HOST_CLI_AUTH_DISABLED_MESSAGE,
-  getCliSpec,
-  hostCliAuthAllowed,
-  readHostCliSessionInfo,
-  verifyHostCliSession,
-  type CliProvider,
-} from "@/lib/server/provider-verify";
+import { decryptCliSessionMetadata } from "@/lib/server/crypto";
+import { cancelCliLogin, verifyWorkspaceCli, wipeWorkspaceCliHome, type CliProvider } from "@/lib/server/cli-sessions";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
 import type { AIProviderId } from "@/lib/types";
 import { errorResponse } from "@/lib/server/http-errors";
@@ -47,14 +40,13 @@ export async function PATCH(request: Request, context: { params: Promise<{ provi
       if (existing.authMethod !== "cli_oauth") {
         return NextResponse.json({ error: "This provider is not connected with a CLI session." }, { status: 400 });
       }
-      if (!hostCliAuthAllowed()) {
-        return NextResponse.json({ error: HOST_CLI_AUTH_DISABLED_MESSAGE }, { status: 403 });
+      let check: { ok: true; text: string } | { ok: false; error: string };
+      try {
+        const meta = decryptCliSessionMetadata(existing.encryptedSecret ?? "", session.workspaceId);
+        check = await verifyWorkspaceCli(session.workspaceId, provider as CliProvider, meta);
+      } catch {
+        check = { ok: false, error: "Stored CLI session could not be decrypted. Sign in again." };
       }
-      const spec = getCliSpec(provider as CliProvider);
-      const info = readHostCliSessionInfo(spec);
-      const check = info.credentialsPresent
-        ? await verifyHostCliSession(spec)
-        : ({ ok: false, error: `No ${spec.binary} CLI credentials found on this server.` } as const);
 
       if (!check.ok) {
         const updated = await tenant.providers.upsert({
@@ -76,27 +68,15 @@ export async function PATCH(request: Request, context: { params: Promise<{ provi
         return NextResponse.json({ ok: false, error: check.error, connection: updated }, { status: 400 });
       }
 
-      const encryptedSecret = encryptCliSessionMetadata(
-        {
-          session_id: `cli-${provider}-${Date.now()}`,
-          account_email: info.accountEmail ?? "",
-          expires_at: "",
-          cli_binary_hash: computeCliBinaryHash(provider, spec.binary),
-          provider,
-          subscription_plan: info.subscriptionPlan ?? undefined,
-        },
-        session.workspaceId
-      );
-
       const updated = await tenant.providers.upsert({
         provider,
         authMethod: "cli_oauth",
-        encryptedSecret,
+        encryptedSecret: existing.encryptedSecret,
         maskedPreview: existing.maskedPreview,
-        accountEmail: info.accountEmail,
-        subscriptionPlan: info.subscriptionPlan,
+        accountEmail: existing.accountEmail,
+        subscriptionPlan: existing.subscriptionPlan,
         cliSessionStatus: "connected",
-        expiresAt: null,
+        expiresAt: existing.expiresAt,
       });
 
       await tenant.auditLogs.insert({
@@ -120,7 +100,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ provi
         error:
           nextAuth === "api_key"
             ? "Save and verify an API key via POST /api/providers to switch this provider to API-key auth."
-            : "Link a verified CLI session via /api/providers/cli-auth (action: verify) to switch to CLI auth.",
+            : "Sign in with the CLI via /api/providers/cli-auth (action: start_login) to switch to CLI auth.",
       },
       { status: 400 }
     );
@@ -144,6 +124,11 @@ export async function DELETE(_request: Request, context: { params: Promise<{ pro
       return NextResponse.json({ error: "Provider not found" }, { status: 404 });
     }
 
+    if (provider === "anthropic" || provider === "openai" || provider === "google") {
+      // Remove this workspace's CLI sign-in files too, so a logout really signs the CLI out.
+      cancelCliLogin(session.workspaceId, provider);
+      await wipeWorkspaceCliHome(session.workspaceId, provider);
+    }
     await tenant.providers.upsert({
       provider,
       authMethod: existing.authMethod,

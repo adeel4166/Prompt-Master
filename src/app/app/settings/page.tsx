@@ -26,6 +26,7 @@ import { useWorkspaceStore, type NotificationSettings } from "@/lib/store";
 import { apiRequest } from "@/lib/api-client";
 import { BillingUpgradePanel } from "@/components/settings/billing-upgrade-panel";
 import { ProviderSubscriptionsPanel } from "@/components/settings/provider-subscriptions-panel";
+import { CliLoginPanel } from "@/components/providers/cli-login-panel";
 import { PRODUCT_NAME } from "@/lib/config";
 import {
   Badge,
@@ -57,32 +58,6 @@ const TABS: { id: SettingsTab; label: string; icon: React.ComponentType<{ classN
 
 const CLI_PROVIDERS: CliProviderId[] = ["anthropic", "openai", "google"];
 const isCliProvider = (id: AIProviderId | null): id is CliProviderId => !!id && (CLI_PROVIDERS as string[]).includes(id);
-
-interface CliProbeState {
-  checking: boolean;
-  installed: boolean | null;
-  version: string | null;
-  authenticated: boolean;
-  installCmd: string;
-  loginCmdDisplay: string;
-  terminalOutput: string;
-  authUrl: string | null;
-  deviceCode: string | null;
-  error: string | null;
-}
-
-const EMPTY_PROBE: CliProbeState = {
-  checking: false,
-  installed: null,
-  version: null,
-  authenticated: false,
-  installCmd: "",
-  loginCmdDisplay: "",
-  terminalOutput: "",
-  authUrl: null,
-  deviceCode: null,
-  error: null,
-};
 
 interface WeeklyReportSummary {
   generatedAt: string;
@@ -259,7 +234,6 @@ function SettingsContent() {
   const [selectedAuthMethod, setSelectedAuthMethod] = useState<AIAuthMethod>("api_key");
   const [modalApiKey, setModalApiKey] = useState("");
   const [savingKey, setSavingKey] = useState(false);
-  const [cliProbe, setCliProbe] = useState<CliProbeState>(EMPTY_PROBE);
 
   // Weekly report (real numbers from GET /api/reports/weekly?format=json)
   const [report, setReport] = useState<WeeklyReportSummary | null>(null);
@@ -285,69 +259,15 @@ function SettingsContent() {
   const activeEditingConnection = aiConnections.find((c) => c.providerId === editingProviderId);
   const editingName = activeEditingConnection?.name ?? activeEditingConnection?.providerName ?? editingProviderId ?? "AI Provider";
 
-  const runCliAction = useCallback(
-    async (providerId: CliProviderId, action: "check" | "start_login" | "verify") => {
-      setCliProbe((prev) => ({ ...prev, checking: true, error: null }));
-      const res = await fetch("/api/providers/cli-auth", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        credentials: "same-origin",
-        body: JSON.stringify({ provider: providerId, action }),
-      }).catch((err: Error) => err);
-      if (res instanceof Error) {
-        setCliProbe((prev) => ({ ...prev, checking: false, error: res.message }));
-        return;
-      }
-      const data = await res.json().catch(() => ({}));
-      setCliProbe({
-        checking: false,
-        installed: data.installed ?? false,
-        version: data.version ?? null,
-        authenticated: Boolean(data.authenticated),
-        installCmd: data.installCmd || "",
-        loginCmdDisplay: data.loginCmdDisplay || "",
-        terminalOutput:
-          data.terminalOutput ||
-          (data.installed
-            ? `${data.loginCmdDisplay || providerId} detected (${data.version || "installed"}) — credentials ${
-                data.authenticated ? "found" : "not found yet"
-              }`
-            : data.installCmd
-            ? `CLI not installed on this server. Install with: ${data.installCmd}`
-            : ""),
-        authUrl: data.authUrl || null,
-        deviceCode: data.deviceCode || null,
-        error: res.ok ? null : data.error || "CLI request failed",
-      });
-      if (action === "verify" && res.ok) {
-        pushToast({
-          title: `${editingName} CLI session linked`,
-          description: data.connection?.accountEmail ? `Signed in as ${data.connection.accountEmail}.` : undefined,
-          variant: "success",
-        });
-        setProviderModalOpen(false);
-        await useWorkspaceStore.getState().refreshWorkspaceLive();
-      }
-    },
-    [editingName, pushToast]
-  );
-
   const openProviderModal = (providerId: AIProviderId) => {
     const conn = aiConnections.find((c) => c.providerId === providerId);
     if (!conn) return;
     setEditingProviderId(providerId);
     setSelectedAuthMethod(conn.authMethod);
     setModalApiKey("");
-    setCliProbe(EMPTY_PROBE);
     setProviderModalOpen(true);
   };
 
-  useEffect(() => {
-    if (providerModalOpen && selectedAuthMethod === "cli_oauth" && isCliProvider(editingProviderId)) {
-      void runCliAction(editingProviderId, "check");
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [providerModalOpen, selectedAuthMethod, editingProviderId]);
 
   const saveApiKey = async () => {
     if (!editingProviderId || !modalApiKey.trim()) return;
@@ -935,87 +855,20 @@ function SettingsContent() {
               </div>
             </div>
           ) : isCliProvider(editingProviderId) ? (
-            <div className="space-y-3 rounded-xl border border-border bg-card p-3.5">
-              <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
-                <div className="flex items-center justify-between text-[10px] text-slate-400">
-                  <span>Server CLI status ({cliProbe.loginCmdDisplay || activeEditingConnection?.cliCommand || editingProviderId})</span>
-                  {cliProbe.checking ? (
-                    <span className="text-amber-400">Checking...</span>
-                  ) : cliProbe.installed ? (
-                    <span className="text-emerald-400">● Installed {cliProbe.version ? `(${cliProbe.version})` : ""}</span>
-                  ) : cliProbe.installed === false ? (
-                    <span className="text-rose-400">● Not installed</span>
-                  ) : null}
-                </div>
-                <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap leading-relaxed text-emerald-300">
-                  {cliProbe.terminalOutput || (cliProbe.checking ? "Probing CLI..." : "")}
-                </pre>
-                {cliProbe.deviceCode && (
-                  <div className="flex items-center justify-between rounded-lg border border-emerald-500/30 bg-slate-900 px-3 py-2">
-                    <span className="text-slate-400">Device Code:</span>
-                    <strong className="text-sm tracking-widest text-emerald-300">{cliProbe.deviceCode}</strong>
-                  </div>
-                )}
-                {cliProbe.authUrl && (
-                  <a
-                    href={cliProbe.authUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 font-sans text-xs font-semibold text-primary-foreground hover:bg-primary/90"
-                  >
-                    Open sign-in page <ExternalLink className="h-3.5 w-3.5" />
-                  </a>
-                )}
-              </div>
-
-              {cliProbe.installed === false && cliProbe.installCmd && (
-                <div className="flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2">
-                  <span className="font-mono text-[11px]">{cliProbe.installCmd}</span>
-                  <button
-                    type="button"
-                    onClick={() => void navigator.clipboard.writeText(cliProbe.installCmd)}
-                    className="inline-flex items-center gap-1 font-semibold text-primary hover:underline"
-                  >
-                    <Copy className="h-3 w-3" /> Copy
-                  </button>
-                </div>
-              )}
-
-              {cliProbe.error && <p className="font-medium text-destructive">{cliProbe.error}</p>}
-
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={cliProbe.checking}
-                    onClick={() => void runCliAction(editingProviderId, "check")}
-                  >
-                    Re-check
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    disabled={cliProbe.checking || cliProbe.installed === false}
-                    onClick={() => void runCliAction(editingProviderId, "start_login")}
-                  >
-                    <Terminal className="h-3.5 w-3.5" /> Start Login
-                  </Button>
-                </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={cliProbe.checking || !cliProbe.authenticated}
-                  onClick={() => void runCliAction(editingProviderId, "verify")}
-                >
-                  <CheckCircle2 className="h-3.5 w-3.5" /> Verify &amp; Link
-                </Button>
-              </div>
-              <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
-                <ShieldCheck className="h-3.5 w-3.5 text-primary" /> A session is only linked after the server detects real CLI credentials.
-              </p>
+            <div className="rounded-xl border border-border bg-card p-3.5">
+              <CliLoginPanel
+                key={editingProviderId}
+                providerId={editingProviderId}
+                providerName={editingName}
+                onLinked={(connection) => {
+                  pushToast({
+                    title: `${editingName} CLI signed in`,
+                    description: connection.accountEmail ? `Signed in as ${connection.accountEmail}.` : "Verified with a live prompt.",
+                    variant: "success",
+                  });
+                  void useWorkspaceStore.getState().refreshWorkspaceLive();
+                }}
+              />
             </div>
           ) : (
             <p className="text-muted-foreground">CLI sign-in is not available for this provider.</p>

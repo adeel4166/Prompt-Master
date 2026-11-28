@@ -4,6 +4,7 @@ import { requireSession } from "@/lib/server/auth";
 import { decryptSecret, encryptSecret, maskApiKey } from "@/lib/server/crypto";
 import { verifyProviderApiKey } from "@/lib/server/provider-verify";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { cancelCliLogin, wipeWorkspaceCliHome } from "@/lib/server/cli-sessions";
 import type { AIProviderConnection, AIProviderId } from "@/lib/types";
 import { errorResponse } from "@/lib/server/http-errors";
 
@@ -161,6 +162,11 @@ export async function DELETE(request: Request) {
 
     const tenant = withWorkspaceScope(session.workspaceId);
     const meta = PROVIDER_META[provider];
+    if (provider === "anthropic" || provider === "openai" || provider === "google") {
+      // Remove this workspace's CLI sign-in files too, so a logout really signs the CLI out.
+      cancelCliLogin(session.workspaceId, provider);
+      await wipeWorkspaceCliHome(session.workspaceId, provider);
+    }
     await tenant.providers.upsert({
       provider,
       authMethod: "api_key",

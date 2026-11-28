@@ -4,8 +4,6 @@ import { decryptSecret } from "@/lib/server/crypto";
 import {
   detectCliBinary,
   getCliSpec,
-  hostCliAuthAllowed,
-  readHostCliSessionInfo,
   verifyProviderApiKey,
   type LiveRateLimitHeaders,
 } from "@/lib/server/provider-verify";
@@ -15,9 +13,9 @@ import { errorResponse } from "@/lib/server/http-errors";
 type LlmProvider = "anthropic" | "openai" | "google";
 
 const PROVIDER_CONFIG: Record<LlmProvider, { name: string; loginCmd: string; installCmd: string }> = {
-  anthropic: { name: "Anthropic Claude", loginCmd: "claude login", installCmd: "npm install -g @anthropic-ai/claude-code" },
+  anthropic: { name: "Anthropic Claude", loginCmd: "claude setup-token", installCmd: "npm install -g @anthropic-ai/claude-code" },
   openai: { name: "OpenAI ChatGPT / Codex", loginCmd: "codex login --device-auth", installCmd: "npm install -g @openai/codex" },
-  google: { name: "Google Gemini", loginCmd: "gemini", installCmd: "npm install -g @google/gemini-cli" },
+  google: { name: "Google Gemini", loginCmd: "gemini (Login with Google)", installCmd: "npm install -g @google/gemini-cli" },
 };
 
 /** Same model -> provider routing as the AI gateway (gpt-* / o-series -> OpenAI, gemini-* -> Google, else Anthropic). */
@@ -58,7 +56,6 @@ export async function GET() {
       tenant.providers.list(),
       tenant.usageLogs.list({ since: thirtyDaysAgo }),
     ]);
-    const allowHostCli = hostCliAuthAllowed();
 
     const results = await Promise.all(
       (["anthropic", "openai", "google"] as LlmProvider[]).map(async (pid) => {
@@ -77,8 +74,8 @@ export async function GET() {
 
         const spec = getCliSpec(pid);
         const binary = await detectCliBinary(spec);
-        // Host CLI login state belongs to the server operator; only disclose it when explicitly allowed.
-        const cliAuthenticated = allowHostCli ? readHostCliSessionInfo(spec).credentialsPresent : false;
+        // CLI sign-in is per workspace (isolated CLI home); the server's own CLI login is never reported.
+        const cliAuthenticated = connected && row?.authMethod === "cli_oauth";
 
         let liveProbed = false;
         let liveError: string | null = null;
@@ -113,7 +110,6 @@ export async function GET() {
           updatedAt: row?.updatedAt?.toISOString() ?? null,
           cliInstalled: binary.installed,
           cliAuthenticated,
-          hostCliAuthAllowed: allowHostCli,
           stats: {
             todayTokens,
             dailyTokenLimit: null,

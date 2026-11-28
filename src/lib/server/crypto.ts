@@ -12,6 +12,12 @@ export interface CliSessionSecretPayload {
   cli_binary_hash: string;
   provider: AIProviderId;
   subscription_plan?: string;
+  /** "workspace" = signed in with the workspace's own subscription in an isolated CLI home. */
+  kind?: "workspace";
+  /** Claude long-lived OAuth token from `claude setup-token`. */
+  oauth_token?: string;
+  /** Encrypted backup of the CLI credential files (Codex / Gemini), keyed by path relative to the CLI home. */
+  cred_files?: Record<string, string>;
 }
 
 function getMasterKey(): Buffer {

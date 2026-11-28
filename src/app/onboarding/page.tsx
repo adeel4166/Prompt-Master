@@ -18,12 +18,12 @@ import {
   ExternalLink,
   Plus,
   Trash2,
-  Copy,
 } from "lucide-react";
 import { useWorkspaceStore } from "@/lib/store";
 import { PRODUCT_NAME, PRODUCT_SHORT_NAME } from "@/lib/config";
 import { ONBOARDING_TEMPLATES } from "@/lib/blueprints";
 import { Badge, Button, Card, CardContent, Input, Progress } from "@/components/ui/primitives";
+import { CliLoginPanel } from "@/components/providers/cli-login-panel";
 
 type TemplateKey = "Web Agency" | "App Studio" | "Startup";
 type LLMProviderId = "anthropic" | "openai" | "google";
@@ -76,29 +76,6 @@ export default function OnboardingWizardPage() {
   >([]);
   const [launching, setLaunching] = useState(false);
   const [activeProviderTab, setActiveProviderTab] = useState<LLMProviderId>("anthropic");
-  const [cliProbe, setCliProbe] = useState<{
-    checking: boolean;
-    installed: boolean | null;
-    version: string | null;
-    authenticated: boolean;
-    installCmd: string;
-    loginCmdDisplay: string;
-    terminalOutput: string;
-    authUrl: string | null;
-    deviceCode: string | null;
-    error: string | null;
-  }>({
-    checking: false,
-    installed: null,
-    version: null,
-    authenticated: false,
-    installCmd: "",
-    loginCmdDisplay: "",
-    terminalOutput: "",
-    authUrl: null,
-    deviceCode: null,
-    error: null,
-  });
   const [showKeys, setShowKeys] = useState<Record<LLMProviderId, boolean>>({
     anthropic: false,
     openai: false,
@@ -111,7 +88,7 @@ export default function OnboardingWizardPage() {
       providerId: "anthropic",
       name: "Anthropic Claude",
       authMethod: "api_key",
-      cliCommand: "claude login",
+      cliCommand: "claude setup-token",
       defaultPlan: "Claude Pro / Max",
       keyPlaceholder: "sk-ant-api03-...",
       portalUrl: "https://console.anthropic.com/settings/keys",
@@ -194,12 +171,17 @@ export default function OnboardingWizardPage() {
               providerId: string;
               status: string;
               apiKeyMasked?: string;
+              authMethod?: "api_key" | "cli_oauth";
+              accountEmail?: string;
             }[]) {
               if (p.providerId === "anthropic" || p.providerId === "openai" || p.providerId === "google") {
+                const connected = p.status === "connected";
                 next[p.providerId] = {
                   ...next[p.providerId],
-                  connected: p.status === "connected",
+                  connected,
                   apiKeyMasked: p.apiKeyMasked || "",
+                  accountEmail: p.accountEmail || "",
+                  ...(connected && p.authMethod ? { authMethod: p.authMethod } : {}),
                 };
               }
             }
@@ -291,59 +273,6 @@ export default function OnboardingWizardPage() {
       pushToast({ title: "Provider Error", description: (err as Error).message, variant: "destructive" });
     }
   };
-
-  const runCliAction = async (providerId: LLMProviderId, action: "check" | "start_login" | "verify") => {
-    setCliProbe((prev) => ({ ...prev, checking: true, error: null }));
-    try {
-      const res = await fetch("/api/providers/cli-auth", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: providerId, action }),
-      });
-      const data = await res.json();
-      setCliProbe({
-        checking: false,
-        installed: data.installed ?? false,
-        version: data.version ?? null,
-        authenticated: Boolean(data.authenticated),
-        installCmd: data.installCmd || "",
-        loginCmdDisplay: data.loginCmdDisplay || providers[providerId].cliCommand,
-        terminalOutput:
-          data.terminalOutput ||
-          (data.installed
-            ? `${providers[providerId].cliCommand} detected (${data.version || "installed"}) — Auth credentials: ${
-                data.authenticated ? "FOUND" : "NOT LOGGED IN YET"
-              }`
-            : `CLI binary not installed on this machine. Run: ${data.installCmd}`),
-        authUrl: data.authUrl || null,
-        deviceCode: data.deviceCode || null,
-        error: res.ok ? null : data.error || "CLI check failed",
-      });
-
-      if (action === "verify" && res.ok) {
-        setProviders((prev) => ({
-          ...prev,
-          [providerId]: {
-            ...prev[providerId],
-            authMethod: "cli_oauth",
-            connected: true,
-            apiKeyMasked: data.connection?.apiKeyMasked || `${providers[providerId].name} CLI`,
-            accountEmail: data.connection?.accountEmail || "",
-          },
-        }));
-        setStatusBanner(`${providers[providerId].name} CLI successfully verified & linked!`);
-      }
-    } catch (err) {
-      setCliProbe((prev) => ({ ...prev, checking: false, error: (err as Error).message }));
-    }
-  };
-
-  useEffect(() => {
-    if (step === 3 && providers[activeProviderTab].authMethod === "cli_oauth") {
-      void runCliAction(activeProviderTab, "check");
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step, activeProviderTab, providers[activeProviderTab].authMethod]);
 
   const handleFinish = async () => {
     if (!companyName.trim()) {
@@ -601,7 +530,7 @@ export default function OnboardingWizardPage() {
                       {activeP.connected && (
                         <p className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400">
                           {activeP.authMethod === "cli_oauth"
-                            ? `CLI Linked: ${activeP.accountEmail}`
+                            ? `CLI signed in${activeP.accountEmail ? `: ${activeP.accountEmail}` : ""}`
                             : `Saved: ${activeP.apiKeyMasked || "Encrypted in Vault"}`}
                         </p>
                       )}
@@ -692,97 +621,24 @@ export default function OnboardingWizardPage() {
                       </div>
                     </div>
                   ) : (
-                    <div className="space-y-3">
-                      {/* Live Server/Sandbox CLI Status Terminal */}
-                      <div className="rounded-xl border border-slate-800 bg-slate-950 p-3.5 font-mono text-xs text-slate-200 space-y-2">
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span className="text-slate-400">Live CLI Sandbox Probe ({activeP.cliCommand})</span>
-                          {cliProbe.checking ? (
-                            <span className="text-amber-400">Checking host CLI...</span>
-                          ) : cliProbe.installed ? (
-                            <span className="text-emerald-400">
-                              ● Installed {cliProbe.version ? `(${cliProbe.version})` : ""}
-                            </span>
-                          ) : cliProbe.installed === false ? (
-                            <span className="text-rose-400">● Not Installed on Host</span>
-                          ) : null}
-                        </div>
-
-                        <pre className="whitespace-pre-wrap text-[11px] leading-relaxed text-emerald-300 max-h-36 overflow-y-auto">
-                          {cliProbe.terminalOutput || `$ ${activeP.cliCommand}`}
-                        </pre>
-
-                        {cliProbe.deviceCode && (
-                          <div className="flex items-center justify-between rounded-lg bg-slate-900 px-3 py-2 border border-emerald-500/30">
-                            <span className="text-slate-400">Device Code:</span>
-                            <strong className="text-sm tracking-widest text-emerald-300">{cliProbe.deviceCode}</strong>
-                          </div>
-                        )}
-
-                        {cliProbe.authUrl && (
-                          <a
-                            href={cliProbe.authUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 font-sans text-xs font-semibold text-primary-foreground hover:bg-primary/90"
-                          >
-                            Open {activeP.name} OAuth Login <ExternalLink className="h-3.5 w-3.5" />
-                          </a>
-                        )}
-                      </div>
-
-                      {cliProbe.installed === false && cliProbe.installCmd && (
-                        <div className="flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs">
-                          <span className="font-mono text-[11px]">{cliProbe.installCmd}</span>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void navigator.clipboard.writeText(cliProbe.installCmd);
-                              setStatusBanner(`Copied install command: ${cliProbe.installCmd}`);
-                            }}
-                            className="inline-flex items-center gap-1 font-semibold text-primary hover:underline"
-                          >
-                            <Copy className="h-3 w-3" /> Copy Install Cmd
-                          </button>
-                        </div>
-                      )}
-
-                      {cliProbe.error && (
-                        <p className="text-xs font-medium text-destructive">{cliProbe.error}</p>
-                      )}
-
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            disabled={cliProbe.checking}
-                            onClick={() => void runCliAction(activeProviderTab, "check")}
-                          >
-                            Re-check CLI Status
-                          </Button>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="secondary"
-                            disabled={cliProbe.checking || cliProbe.installed === false}
-                            onClick={() => void runCliAction(activeProviderTab, "start_login")}
-                          >
-                            <Terminal className="h-3.5 w-3.5" /> Run `{activeP.cliCommand}`
-                          </Button>
-                        </div>
-
-                        <Button
-                          type="button"
-                          size="sm"
-                          disabled={cliProbe.checking || !cliProbe.authenticated}
-                          onClick={() => void runCliAction(activeProviderTab, "verify")}
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" /> Verify &amp; Link CLI Session
-                        </Button>
-                      </div>
-                    </div>
+                    <CliLoginPanel
+                      key={activeProviderTab}
+                      providerId={activeProviderTab}
+                      providerName={activeP.name}
+                      onLinked={(connection) => {
+                        setProviders((prev) => ({
+                          ...prev,
+                          [activeProviderTab]: {
+                            ...prev[activeProviderTab],
+                            authMethod: "cli_oauth",
+                            connected: true,
+                            apiKeyMasked: connection.apiKeyMasked || `${prev[activeProviderTab].name} CLI`,
+                            accountEmail: connection.accountEmail || "",
+                          },
+                        }));
+                        setStatusBanner(`${providers[activeProviderTab].name} CLI signed in and verified for this workspace!`);
+                      }}
+                    />
                   )}
                 </div>
 

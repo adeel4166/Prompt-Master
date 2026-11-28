@@ -1,248 +1,291 @@
-import { spawn } from "child_process";
-import os from "os";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
-import { computeCliBinaryHash, encryptCliSessionMetadata } from "@/lib/server/crypto";
 import {
-  HOST_CLI_AUTH_DISABLED_MESSAGE,
-  buildCliChildEnv,
-  detectCliBinary,
-  getCliSpec,
-  hostCliAuthAllowed,
-  readHostCliSessionInfo,
-  verifyHostCliSession,
-} from "@/lib/server/provider-verify";
+  computeCliBinaryHash,
+  decryptCliSessionMetadata,
+  encryptCliSessionMetadata,
+  type CliSessionSecretPayload,
+} from "@/lib/server/crypto";
+import { detectCliBinary, getCliSpec } from "@/lib/server/provider-verify";
+import {
+  CLI_BINARY,
+  CLI_LOGIN_COMMAND,
+  buildWorkspaceSessionMeta,
+  cancelCliLogin,
+  ensureWorkspaceCliHome,
+  getCliLogin,
+  getCliLoginView,
+  hasCredFiles,
+  isClaudeOauthToken,
+  readWorkspaceAccountInfo,
+  startCliLogin,
+  submitCliLoginCode,
+  verifyWorkspaceCli,
+  type CliProvider,
+} from "@/lib/server/cli-sessions";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
 import { errorResponse } from "@/lib/server/http-errors";
+import { rateLimit, tooManyRequests } from "@/lib/server/rate-limit";
+
+export const maxDuration = 300;
 
 const cliAuthSchema = z.object({
   provider: z.enum(["anthropic", "openai", "google"]),
-  action: z.enum(["check", "start_login", "verify"]),
+  action: z.enum(["check", "start_login", "submit_code", "poll", "save_token", "verify", "cancel"]),
+  code: z.string().max(2048).optional(),
+  token: z.string().max(512).optional(),
 });
 
+const PROVIDER_LABEL: Record<CliProvider, string> = {
+  anthropic: "Claude",
+  openai: "ChatGPT / Codex",
+  google: "Google Gemini",
+};
+
 /**
- * CLI subscription login.
+ * Per-workspace CLI subscription login.
  *
- * SECURITY: the claude / codex / gemini CLIs keep their OAuth login in the HOME directory of the OS
- * user running this server. On a shared host that is the operator's own account, so a tenant must
- * never be linked to it implicitly. Unless ALLOW_HOST_CLI_AUTH=true is set, this route:
- *  - `check`: reports only whether the binary is installed (never the host login state / email),
- *  - `start_login` / `verify`: refuse with 403.
+ * Every workspace signs the official CLI in with its OWN subscription inside an isolated CLI home
+ * (see lib/server/cli-sessions.ts). The server operator's own CLI login is never read or used.
+ *
+ * Actions:
+ *  - check        installed CLI + this workspace's linked session + any sign-in in progress
+ *  - start_login  start `claude setup-token` / `codex login --device-auth` / Gemini Google login
+ *  - submit_code  (Claude, Gemini) pass the authorization code from the sign-in page to the CLI
+ *  - poll         (Codex) check whether the device-code sign-in was approved
+ *  - save_token   (Claude) link a token the user generated with `claude setup-token` on their own machine
+ *  - verify       re-test the linked session with a real headless prompt
+ *  - cancel       abort a sign-in in progress
  */
 export async function POST(request: Request) {
   try {
     const session = await requireSession();
-    const body = await request.json();
+    const body = await request.json().catch(() => null);
     const parsed = cliAuthSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json({ error: "Invalid CLI auth request" }, { status: 400 });
     }
-
     const { provider, action } = parsed.data;
+    const workspaceId = session.workspaceId;
+    const tenant = withWorkspaceScope(workspaceId);
     const spec = getCliSpec(provider);
-    const allowed = hostCliAuthAllowed();
     const binary = await detectCliBinary(spec);
-    const hostInfo = allowed ? readHostCliSessionInfo(spec) : null;
+
+    if (action !== "check" && action !== "poll") {
+      const retryAfter = rateLimit(`cli-auth:${workspaceId}`, 30, 10 * 60_000);
+      if (retryAfter !== null) return tooManyRequests(retryAfter);
+    }
+
+    const existing = await tenant.providers.getByProvider(provider);
+    const linked = Boolean(
+      existing && existing.authMethod === "cli_oauth" && existing.encryptedSecret && existing.cliSessionStatus !== "disconnected"
+    );
 
     const status = {
       installed: binary.installed,
       binaryPath: binary.binaryPath,
       version: binary.version,
-      hostCliAuthAllowed: allowed,
-      // Credential files present on the host — only disclosed when the operator opted in.
-      authenticated: Boolean(hostInfo?.credentialsPresent),
-      credDetected: Boolean(hostInfo?.credentialsPresent),
-      detectedAccountEmail: hostInfo?.accountEmail ?? null,
       installCmd: spec.installCmd,
-      loginCmdDisplay: spec.loginCmdDisplay,
+      loginCmdDisplay: CLI_LOGIN_COMMAND[provider],
+      linked,
+      authenticated: linked,
+      accountEmail: linked ? existing?.accountEmail ?? null : null,
+      subscriptionPlan: linked ? existing?.subscriptionPlan ?? null : null,
+      supportsTokenPaste: provider === "anthropic",
+      usesDeviceCode: provider === "openai",
+    };
+
+    const fail = (error: string, httpStatus = 400, extra: Record<string, unknown> = {}) =>
+      NextResponse.json({ ok: false, provider, ...status, error, ...extra }, { status: httpStatus });
+
+    /** Saves a verified workspace session and returns the API response. */
+    const saveSession = async (meta: CliSessionSecretPayload, verifyOutput: string) => {
+      const encryptedSecret = encryptCliSessionMetadata(meta, workspaceId);
+      const preview =
+        provider === "anthropic" && meta.oauth_token
+          ? `claude setup-token …${meta.oauth_token.slice(-4)}`
+          : `${spec.binary}${binary.version ? ` (${binary.version})` : ""}`;
+      const saved = await tenant.providers.upsert({
+        provider,
+        authMethod: "cli_oauth",
+        encryptedSecret,
+        maskedPreview: preview.slice(0, 120),
+        accountEmail: meta.account_email || null,
+        subscriptionPlan: meta.subscription_plan ?? null,
+        cliSessionStatus: "connected",
+        expiresAt: meta.expires_at ? new Date(meta.expires_at) : null,
+      });
+      await tenant.auditLogs.insert({
+        actor: session.name,
+        action: "CLI_OAUTH_SESSION_LINKED",
+        target: `${provider} (${spec.binary})`,
+        metadata: { version: binary.version, isolatedWorkspaceSession: true, accountEmail: meta.account_email || null },
+      });
+      return NextResponse.json({
+        ok: true,
+        provider,
+        ...status,
+        linked: true,
+        authenticated: true,
+        accountEmail: saved.accountEmail,
+        subscriptionPlan: saved.subscriptionPlan,
+        state: "succeeded",
+        pending: null,
+        terminalOutput: `✔ ${PROVIDER_LABEL[provider]} CLI signed in for this workspace and verified with a live prompt.\n> ${verifyOutput.slice(0, 200)}`,
+        connection: {
+          id: saved.id,
+          providerId: saved.provider,
+          authMethod: saved.authMethod,
+          status: saved.cliSessionStatus,
+          apiKeyMasked: saved.maskedPreview,
+          accountEmail: saved.accountEmail,
+          subscriptionPlan: saved.subscriptionPlan,
+        },
+      });
     };
 
     if (action === "check") {
+      const pending = getCliLoginView(workspaceId, provider);
       return NextResponse.json({
         ok: true,
         provider,
         ...status,
-        ...(allowed ? {} : { notice: HOST_CLI_AUTH_DISABLED_MESSAGE }),
+        pending,
+        terminalOutput: binary.installed
+          ? `${spec.binary} ${binary.version ?? ""} installed on server.\nThis workspace: ${
+              linked
+                ? `signed in${existing?.accountEmail ? ` as ${existing.accountEmail}` : ""}${
+                    existing?.subscriptionPlan ? ` · ${existing.subscriptionPlan}` : ""
+                  }`
+                : "not signed in yet"
+            }`
+          : `${spec.binary} is not installed on this server.`,
       });
     }
 
-    if (!allowed) {
-      return NextResponse.json({ ok: false, provider, ...status, error: HOST_CLI_AUTH_DISABLED_MESSAGE }, { status: 403 });
+    if (action === "cancel") {
+      cancelCliLogin(workspaceId, provider);
+      return NextResponse.json({ ok: true, provider, ...status, pending: null });
     }
 
-    if (!status.installed) {
-      return NextResponse.json(
-        {
-          ok: false,
-          provider,
-          ...status,
-          terminalOutput: `Command '${spec.binary}' not found on this server.\nInstall it first with:\n  ${spec.installCmd}`,
-          error: `${spec.binary} CLI is not installed on this machine. Run "${spec.installCmd}" first.`,
-        },
-        { status: 400 }
-      );
+    if (!binary.installed) {
+      return fail(`${spec.binary} CLI is not installed on this server. Install it with: ${spec.installCmd}`, 503);
     }
 
     if (action === "start_login") {
-      if (process.platform === "win32") {
-        return NextResponse.json(
-          {
-            ok: false,
-            provider,
-            ...status,
-            error: `Run "${spec.loginCmdDisplay}" in a terminal on the server, then click Verify.`,
-          },
-          { status: 400 }
-        );
+      const view = await startCliLogin(workspaceId, provider);
+      if (view.state === "failed") {
+        return fail(view.error ?? "Could not start CLI sign-in.", 502, { pending: null, terminalOutput: view.terminalOutput });
       }
-
-      // Start the real login command and capture its first output (auth URL / device code).
-      const output = await new Promise<{ text: string; authUrl: string | null; deviceCode: string | null; exitCode: number | null; spawnError: string | null }>((resolve) => {
-        let collected = "";
-        let done = false;
-        let exitCode: number | null = null;
-        let spawnError: string | null = null;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          const clean = collected.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, "").trim();
-          const urlMatch = clean.match(
-            /https?:\/\/(?:accounts\.google\.com|claude\.ai|auth\.openai\.com|console\.anthropic\.com)[^\s"'<>]*/i
-          );
-          const codeMatch = clean.match(/\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b/);
-          resolve({
-            text: clean,
-            authUrl: urlMatch ? urlMatch[0] : null,
-            deviceCode: codeMatch ? codeMatch[1] : null,
-            exitCode,
-            spawnError,
-          });
-        };
-
-        try {
-          const child = spawn(spec.binary, spec.loginArgs, {
-            stdio: ["pipe", "pipe", "pipe"],
-            cwd: os.tmpdir(),
-            env: buildCliChildEnv(provider === "google" ? { GOOGLE_GENAI_USE_GCA: "true" } : {}),
-          });
-          child.stdout?.on("data", (d: Buffer) => {
-            collected += d.toString("utf8");
-          });
-          child.stderr?.on("data", (d: Buffer) => {
-            collected += d.toString("utf8");
-          });
-          child.on("close", (code) => {
-            exitCode = code;
-            finish();
-          });
-          child.on("error", (err) => {
-            spawnError = err.message;
-            finish();
-          });
-          setTimeout(finish, 6000);
-          setTimeout(() => {
-            try {
-              child.kill();
-            } catch {}
-          }, 600_000);
-        } catch (err) {
-          spawnError = (err as Error).message;
-          finish();
-        }
+      await tenant.auditLogs.insert({
+        actor: session.name,
+        action: "CLI_OAUTH_LOGIN_STARTED",
+        target: `${provider} (${spec.binary})`,
+        metadata: { command: CLI_LOGIN_COMMAND[provider] },
       });
-
-      if (output.spawnError) {
-        return NextResponse.json(
-          { ok: false, provider, ...status, error: `Failed to start ${spec.loginCmdDisplay}: ${output.spawnError}` },
-          { status: 500 }
-        );
-      }
-      if (!output.authUrl && !output.deviceCode && output.exitCode !== null && output.exitCode !== 0) {
-        return NextResponse.json(
-          {
-            ok: false,
-            provider,
-            ...status,
-            terminalOutput: output.text,
-            error: `${spec.loginCmdDisplay} exited with code ${output.exitCode}.`,
-          },
-          { status: 400 }
-        );
-      }
-
       return NextResponse.json({
         ok: true,
         provider,
         ...status,
-        terminalOutput: output.text || `${spec.loginCmdDisplay} is running but has not printed a login URL yet.`,
-        authUrl: output.authUrl,
-        deviceCode: output.deviceCode,
+        pending: view,
+        state: view.state,
+        authUrl: view.authUrl,
+        deviceCode: view.deviceCode,
+        needsCode: view.needsCode,
+        terminalOutput: view.terminalOutput,
       });
     }
 
-    // action === "verify": prove the CLI session works by running the real binary.
-    if (!hostInfo?.credentialsPresent) {
-      return NextResponse.json(
-        {
-          ok: false,
-          provider,
-          ...status,
-          error: `No ${spec.binary} CLI credentials found on this server. Run "${spec.loginCmdDisplay}" and sign in, then verify again.`,
-        },
-        { status: 400 }
-      );
+    if (action === "submit_code") {
+      if (provider === "openai") {
+        return fail("Codex uses a device code: approve it in the browser, nothing needs to be pasted here.");
+      }
+      if (!parsed.data.code?.trim()) return fail("Paste the authorization code from the sign-in page.");
+      const result = await submitCliLoginCode(workspaceId, provider, parsed.data.code);
+      if (!result.ok) return fail(result.error, 400, { pending: null });
+      const meta = buildWorkspaceSessionMeta(provider, result.home, {
+        oauthToken: result.oauthToken,
+        account: readWorkspaceAccountInfo(provider, result.home),
+        binaryHash: computeCliBinaryHash(provider, spec.binary),
+      });
+      const check = await verifyWorkspaceCli(workspaceId, provider, meta);
+      if (!check.ok) return fail(`Signed in, but the live test prompt failed: ${check.error}`, 400, { pending: null });
+      return saveSession(meta, check.text);
     }
 
-    const check = await verifyHostCliSession(spec);
-    if (!check.ok) {
-      return NextResponse.json({ ok: false, provider, ...status, error: check.error }, { status: 400 });
+    if (action === "poll") {
+      const pending = getCliLogin(workspaceId, provider);
+      if (!pending) return fail("No sign-in is in progress. Click “Sign in” again.", 404, { pending: null });
+      if (pending.state === "failed") {
+        const view = getCliLoginView(workspaceId, provider);
+        cancelCliLogin(workspaceId, provider);
+        return fail(view?.error ?? "Sign-in failed.", 400, { state: "failed", pending: null });
+      }
+      if (pending.state !== "verifying") {
+        return NextResponse.json({ ok: true, provider, ...status, state: pending.state, pending: getCliLoginView(workspaceId, provider) });
+      }
+      // Device-code sign-in completed: verify and save once.
+      const home = pending.home;
+      pending.state = "succeeded";
+      cancelCliLogin(workspaceId, provider);
+      if (!hasCredFiles(provider, home)) return fail("Sign-in finished but no credentials were written. Start again.", 400, { pending: null });
+      const meta = buildWorkspaceSessionMeta(provider, home, {
+        account: readWorkspaceAccountInfo(provider, home),
+        binaryHash: computeCliBinaryHash(provider, spec.binary),
+      });
+      const check = await verifyWorkspaceCli(workspaceId, provider, meta);
+      if (!check.ok) return fail(`Signed in, but the live test prompt failed: ${check.error}`, 400, { pending: null });
+      return saveSession(meta, check.text);
     }
 
-    const tenant = withWorkspaceScope(session.workspaceId);
-    const encryptedSecret = encryptCliSessionMetadata(
-      {
-        session_id: `cli-${provider}-${Date.now()}`,
-        account_email: hostInfo.accountEmail ?? "",
-        expires_at: "",
-        cli_binary_hash: computeCliBinaryHash(provider, spec.binary),
-        provider,
-        subscription_plan: hostInfo.subscriptionPlan ?? undefined,
-      },
-      session.workspaceId
-    );
+    if (action === "save_token") {
+      if (provider !== "anthropic") return fail("Only Claude supports pasting a `claude setup-token` token.");
+      const token = (parsed.data.token ?? "").trim();
+      if (!isClaudeOauthToken(token)) {
+        return fail("That is not a Claude subscription token. Run `claude setup-token` and paste the token that starts with sk-ant-oat01-.");
+      }
+      cancelCliLogin(workspaceId, provider);
+      const home = await ensureWorkspaceCliHome(workspaceId, provider);
+      const meta = buildWorkspaceSessionMeta(provider, home, {
+        oauthToken: token,
+        account: readWorkspaceAccountInfo(provider, home),
+        binaryHash: computeCliBinaryHash(provider, spec.binary),
+      });
+      const check = await verifyWorkspaceCli(workspaceId, provider, meta);
+      if (!check.ok) return fail(`Claude rejected this token: ${check.error}`);
+      return saveSession(meta, check.text);
+    }
 
-    const saved = await tenant.providers.upsert({
+    // action === "verify": re-test the linked session with a real prompt.
+    if (!existing || existing.authMethod !== "cli_oauth" || !existing.encryptedSecret) {
+      return fail(`This workspace has no ${PROVIDER_LABEL[provider]} CLI session yet. Click “Sign in” first.`);
+    }
+    let meta: CliSessionSecretPayload;
+    try {
+      meta = decryptCliSessionMetadata(existing.encryptedSecret, workspaceId);
+    } catch {
+      return fail("Stored CLI session could not be decrypted. Sign in again.");
+    }
+    const check = await verifyWorkspaceCli(workspaceId, provider, meta);
+    await tenant.providers.upsert({
       provider,
       authMethod: "cli_oauth",
-      encryptedSecret,
-      maskedPreview: `${spec.binary}${binary.version ? ` (${binary.version})` : ""}`.slice(0, 120),
-      accountEmail: hostInfo.accountEmail,
-      subscriptionPlan: hostInfo.subscriptionPlan,
-      cliSessionStatus: "connected",
-      expiresAt: null,
+      encryptedSecret: existing.encryptedSecret,
+      maskedPreview: existing.maskedPreview,
+      accountEmail: existing.accountEmail,
+      subscriptionPlan: existing.subscriptionPlan,
+      cliSessionStatus: check.ok ? "connected" : "disconnected",
+      expiresAt: existing.expiresAt,
     });
-
-    await tenant.auditLogs.insert({
-      actor: session.name,
-      action: "CLI_OAUTH_SESSION_VERIFIED",
-      target: `${provider} (${spec.binary})`,
-      metadata: { binaryPath: binary.binaryPath, version: binary.version, hostCliAuth: true },
-    });
-
+    if (!check.ok) return fail(check.error, 400, { linked: false, authenticated: false });
     return NextResponse.json({
       ok: true,
       provider,
       ...status,
-      terminalOutput: check.output,
-      connection: {
-        id: saved.id,
-        providerId: saved.provider,
-        authMethod: saved.authMethod,
-        status: saved.cliSessionStatus,
-        apiKeyMasked: saved.maskedPreview,
-        accountEmail: saved.accountEmail,
-      },
+      linked: true,
+      authenticated: true,
+      terminalOutput: `✔ Live test prompt succeeded via ${CLI_BINARY[provider]}: ${check.text.slice(0, 200)}`,
     });
   } catch (err) {
     return errorResponse(err);
