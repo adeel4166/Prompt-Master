@@ -2,7 +2,7 @@ import crypto from "crypto";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
-import { encryptSecret } from "@/lib/server/crypto";
+import { decryptSecret, encryptSecret } from "@/lib/server/crypto";
 import {
   CONNECTOR_CATALOG,
   discoverRemoteMcpTools,
@@ -12,6 +12,7 @@ import {
 } from "@/lib/server/connectors";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
 import type { ScopeDecision } from "@/lib/server/schema";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const createConnectorSchema = z.object({
   slug: z.enum([
@@ -99,7 +100,9 @@ export async function POST(request: Request) {
     let rawConfig = configSecret?.trim() || "";
     let discoveredTools = catalogEntry?.defaultTools ?? [];
     let defaultMatrix: Record<string, ScopeDecision> = { ...(catalogEntry?.defaultScopeMatrix ?? {}) };
-    let discoveryNote = "Connected and verified.";
+    let discoveryNote = "";
+
+    const existing = slug !== "custom_mcp" ? await tenant.mcpConnectors.getBySlug(slug) : null;
 
     if (slug === "custom_mcp") {
       if (!serverUrl?.trim() || !/^https?:\/\//i.test(serverUrl.trim())) {
@@ -110,15 +113,37 @@ export async function POST(request: Request) {
         authHeader: authHeader?.trim() || undefined,
       });
       const slugPrefix = (name || "custom").toLowerCase().replace(/[^a-z0-9]+/g, "_");
-      const discovery = await discoverRemoteMcpTools(serverUrl.trim(), authHeader, slugPrefix);
-      discoveredTools = discovery.tools;
-      discoveryNote = discovery.note;
+      try {
+        const discovery = await discoverRemoteMcpTools(serverUrl.trim(), authHeader, slugPrefix);
+        discoveredTools = discovery.tools;
+        discoveryNote = discovery.note;
+      } catch (err) {
+        return NextResponse.json({ error: (err as Error).message }, { status: 400 });
+      }
       defaultMatrix = {};
       for (const tool of discoveredTools) {
         defaultMatrix[tool.name] = tool.riskLevel === "low" ? "allow" : "hold";
       }
-    } else if (rawConfig) {
-      const testRes = await testConnectorConnection(slug, rawConfig);
+    } else {
+      // Every connector must be verified live against its provider before it is marked connected.
+      let configToTest = rawConfig;
+      if (!configToTest && existing?.encryptedConfig) {
+        try {
+          configToTest = decryptSecret(existing.encryptedConfig, session.workspaceId);
+        } catch {
+          return NextResponse.json(
+            { error: "Stored connector credential could not be decrypted. Paste the credential again." },
+            { status: 400 }
+          );
+        }
+      }
+      if (!configToTest) {
+        return NextResponse.json(
+          { error: `${catalogEntry?.credentialLabel ?? "A credential"} is required to connect ${catalogEntry?.name ?? slug}.` },
+          { status: 400 }
+        );
+      }
+      const testRes = await testConnectorConnection(slug, configToTest);
       if (!testRes.ok) {
         return NextResponse.json({ error: testRes.detail }, { status: 400 });
       }
@@ -130,7 +155,6 @@ export async function POST(request: Request) {
       ...(scopeMatrix ?? {}),
     };
 
-    const existing = slug !== "custom_mcp" ? await tenant.mcpConnectors.getBySlug(slug) : null;
     const connectorId = existing?.id ?? `conn-${slug.slice(0, 10)}-${crypto.randomBytes(3).toString("hex")}`;
 
     const saved = await tenant.mcpConnectors.upsert({
@@ -141,9 +165,7 @@ export async function POST(request: Request) {
       authType: slug === "custom_mcp" ? "mcp_remote" : catalogEntry?.authType ?? "api_token",
       status: "connected",
       encryptedConfig: rawConfig ? encryptSecret(rawConfig, session.workspaceId) : existing?.encryptedConfig ?? null,
-      maskedPreview: rawConfig
-        ? maskConnectorConfig(slug, rawConfig)
-        : existing?.maskedPreview ?? catalogEntry?.credentialPlaceholder ?? "configured",
+      maskedPreview: rawConfig ? maskConnectorConfig(slug, rawConfig) : existing?.maskedPreview ?? null,
       scopeMatrixJson: finalMatrix,
       discoveredToolsJson: discoveredTools,
       lastSyncAt: new Date(),
@@ -190,6 +212,6 @@ export async function POST(request: Request) {
       { status: 201 }
     );
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

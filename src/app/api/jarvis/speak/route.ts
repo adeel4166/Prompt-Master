@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { synthesizeJarvisSpeech } from "@/lib/server/jarvis-voice";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const speakSchema = z.object({
   text: z.string().min(1).max(1000),
@@ -34,12 +35,8 @@ export async function POST(request: Request) {
       return NextResponse.json({ mode: "off" });
     }
 
-    if (result.kind === "fallback") {
-      return NextResponse.json({
-        fallback: result.fallback,
-        text: result.text,
-        reason: result.reason,
-      });
+    if (result.kind === "error") {
+      return NextResponse.json({ error: result.reason, reason: result.reason }, { status: result.status });
     }
 
     return new NextResponse(new Uint8Array(result.buffer), {
@@ -51,6 +48,6 @@ export async function POST(request: Request) {
       },
     });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

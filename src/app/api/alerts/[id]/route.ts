@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireSession } from "@/lib/server/auth";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 export async function PATCH(_request: Request, context: { params: Promise<{ id: string }> }) {
   try {
@@ -12,6 +13,6 @@ export async function PATCH(_request: Request, context: { params: Promise<{ id: 
     await tenant.auditLogs.insert({ actor: session.name, action: "ALERT_RESOLVED", target: id });
     return NextResponse.json({ ok: true });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

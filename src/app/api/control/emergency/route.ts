@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const emergencySchema = z.object({
   paused: z.boolean(),
@@ -30,6 +31,6 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ ok: true, companyPaused: ws.companyPaused });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

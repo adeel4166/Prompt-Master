@@ -5,11 +5,17 @@ import { requireSession } from "@/lib/server/auth";
 import { getMysqlDb } from "@/lib/server/db";
 import { sendVerificationOtpEmail } from "@/lib/server/mailer";
 import { emailVerifications, users } from "@/lib/server/schema";
+import { clientIp, rateLimit, tooManyRequests } from "@/lib/server/rate-limit";
+import { errorResponse } from "@/lib/server/http-errors";
 
 export async function POST(request: Request) {
   try {
+    {
+      const wait = rateLimit(`auth/resend-otp:${clientIp(request)}`, 5, 15 * 60_000);
+      if (wait) return tooManyRequests(wait);
+    }
     const body = (await request.json().catch(() => ({}))) as { email?: string };
-    const session = await requireSession().catch(() => null);
+    const session = await requireSession({ allowUnverifiedEmail: true }).catch(() => null);
     const targetEmail = (body.email || session?.email || "").trim().toLowerCase();
     if (!targetEmail) {
       return NextResponse.json({ error: "Email is required" }, { status: 400 });
@@ -35,13 +41,15 @@ export async function POST(request: Request) {
     });
 
     const mailRes = await sendVerificationOtpEmail(u.email, u.name, code);
+    if (!mailRes.delivered) {
+      return NextResponse.json({ error: "We couldn't send the verification email. Please try again shortly." }, { status: 502 });
+    }
     return NextResponse.json({
       ok: true,
       delivered: mailRes.delivered,
       provider: mailRes.provider,
-      ...(mailRes.provider === "console_dev" ? { devOtpPreview: code } : {}),
     });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

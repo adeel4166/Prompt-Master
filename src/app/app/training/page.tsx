@@ -1,10 +1,10 @@
 "use client";
 
-import React from "react";
+import React, { useState } from "react";
 import Link from "next/link";
 import { GraduationCap, CheckCircle2, XCircle, RotateCcw, ArrowRight, Sparkles } from "lucide-react";
 import { useWorkspaceStore } from "@/lib/store";
-import { Badge, Button, Card, CardContent } from "@/components/ui/primitives";
+import { Badge, Button, Card, CardContent, EmptyState } from "@/components/ui/primitives";
 import { AgentAvatar } from "@/components/ui/status-ui";
 import { formatRelativeTime } from "@/lib/utils";
 
@@ -13,6 +13,15 @@ export default function TrainingPage() {
   const agents = useWorkspaceStore((s) => s.agents);
   const approveTraining = useWorkspaceStore((s) => s.approveTraining);
   const rollbackTraining = useWorkspaceStore((s) => s.rollbackTraining);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const run = async (id: string, fn: (id: string) => Promise<void>) => {
+    setBusyId(id);
+    try {
+      await fn(id);
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -30,6 +39,18 @@ export default function TrainingPage() {
       </div>
 
       <div className="space-y-4">
+        {requests.length === 0 && (
+          <EmptyState
+            icon={<GraduationCap className="h-5 w-5" />}
+            title="No training proposals"
+            description="Proposals appear here after an HR evaluation flags an agent. Run one from Agent Health."
+            action={
+              <Link href="/app/hr">
+                <Button size="sm" variant="outline">Open Agent Health</Button>
+              </Link>
+            }
+          />
+        )}
         {requests.map((req) => {
           const agent = agents.find((a) => a.id === req.agentId);
           const gain = req.afterScore - req.beforeScore;
@@ -67,7 +88,7 @@ export default function TrainingPage() {
                       </div>
                       <h3 className="mt-1 text-base font-bold">{req.title}</h3>
                       <p className="text-xs text-muted-foreground">
-                        Target: <span className="font-medium text-foreground">{agent?.name}</span> ·{" "}
+                        Target: <span className="font-medium text-foreground">{agent?.name ?? req.agentId}</span> ·{" "}
                         {formatRelativeTime(req.createdAt)}
                       </p>
                     </div>
@@ -84,7 +105,7 @@ export default function TrainingPage() {
                       <p className="text-[10px] uppercase text-muted-foreground">After</p>
                       <p className="text-lg font-bold text-emerald-600 dark:text-emerald-400">{req.afterScore}</p>
                     </div>
-                    <Badge variant="green">+{gain} pts</Badge>
+                    <Badge variant={gain >= 0 ? "green" : "red"}>{gain >= 0 ? `+${gain}` : gain} pts</Badge>
                   </div>
                 </div>
 
@@ -96,6 +117,7 @@ export default function TrainingPage() {
                     <p className="flex items-center gap-1.5 font-semibold">
                       <Sparkles className="h-3.5 w-3.5 text-primary" /> Proposed Prompt & Rule Diff
                     </p>
+                    {req.proposedChanges.length === 0 && <p className="text-muted-foreground">No changes listed.</p>}
                     <ul className="list-disc pl-4 space-y-1 text-muted-foreground">
                       {req.proposedChanges.map((ch, idx) => (
                         <li key={idx}>{ch}</li>
@@ -107,6 +129,9 @@ export default function TrainingPage() {
                   <div className="rounded-xl border border-border p-3.5 text-xs space-y-2">
                     <p className="font-semibold">Golden-Task Benchmark Results</p>
                     <div className="space-y-1.5">
+                      {req.goldenTasks.length === 0 && (
+                        <p className="text-muted-foreground">Golden tasks run when the proposal is approved.</p>
+                      )}
                       {req.goldenTasks.map((gt, idx) => (
                         <div key={idx} className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-2.5 py-1.5">
                           <span className="truncate">{gt.name}</span>
@@ -120,8 +145,12 @@ export default function TrainingPage() {
                               {gt.before}
                             </span>
                             <ArrowRight className="h-3 w-3 text-muted-foreground" />
-                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
-                              <CheckCircle2 className="h-3.5 w-3.5" />
+                            <span
+                              className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
+                                gt.after === "pass" ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600 dark:text-rose-400"
+                              }`}
+                            >
+                              {gt.after === "pass" ? <CheckCircle2 className="h-3.5 w-3.5" /> : <XCircle className="h-3.5 w-3.5" />}
                               {gt.after}
                             </span>
                           </div>
@@ -133,16 +162,17 @@ export default function TrainingPage() {
 
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
                   <Link href={`/app/agents/${req.agentId}`} className="text-xs font-medium text-primary hover:underline">
-                    View {agent?.name}&apos;s full version history →
+                    Open {agent?.name ?? "agent"} profile →
                   </Link>
                   <div className="flex items-center gap-2">
-                    {req.status === "approved" ? (
-                      <Button size="sm" variant="outline" onClick={() => rollbackTraining(req.id)}>
-                        <RotateCcw className="h-3.5 w-3.5" /> Rollback to {req.versionFrom}
+                    {req.status === "approved" && (
+                      <Button size="sm" variant="outline" disabled={busyId === req.id} onClick={() => void run(req.id, rollbackTraining)}>
+                        <RotateCcw className="h-3.5 w-3.5" /> {busyId === req.id ? "Rolling back..." : `Rollback to ${req.versionFrom}`}
                       </Button>
-                    ) : (
-                      <Button size="sm" variant="success" onClick={() => approveTraining(req.id)}>
-                        <GraduationCap className="h-4 w-4" /> Approve Training ({req.versionTo})
+                    )}
+                    {req.status === "pending" && (
+                      <Button size="sm" variant="success" disabled={busyId === req.id} onClick={() => void run(req.id, approveTraining)}>
+                        <GraduationCap className="h-4 w-4" /> {busyId === req.id ? "Running golden tasks..." : `Approve Training (${req.versionTo})`}
                       </Button>
                     )}
                   </div>

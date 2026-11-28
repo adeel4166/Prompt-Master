@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { Worker } from "bullmq";
+import { UnrecoverableError, Worker } from "bullmq";
 import IORedis from "ioredis";
 
 // Auto-load .env when running standalone via `npm run worker:dev`
@@ -14,7 +14,7 @@ if (fs.existsSync(envPath)) {
   }
 }
 
-import { executeThreeAgentPipeline } from "../lib/server/pipeline";
+import { PipelineError, executeThreeAgentPipeline } from "../lib/server/pipeline";
 import { TASK_QUEUE_NAME, type TaskExecutionJobPayload, getRedisUrl } from "../lib/server/queue";
 import { withWorkspaceScope } from "../lib/server/tenant-db";
 
@@ -59,15 +59,24 @@ async function startWorker() {
         `[pm-worker] Job ${job.id} picked up — workspace=${workspaceId} project=${projectId} task=${taskId}`
       );
 
-      const res = await executeThreeAgentPipeline({
-        workspaceId,
-        projectId,
-        taskId,
-        triggeredBy,
-      });
+      let res;
+      try {
+        res = await executeThreeAgentPipeline({
+          workspaceId,
+          projectId,
+          taskId,
+          triggeredBy,
+        });
+      } catch (err) {
+        // Configuration / QA / reviewer failures cannot succeed on retry — fail the job immediately.
+        if (err instanceof PipelineError && !err.retryable) {
+          throw new UnrecoverableError(err.message);
+        }
+        throw err;
+      }
 
       console.log(
-        `[pm-worker] Job ${job.id} completed — PR #${res.prNumber} (${res.approvalId}), mode=${res.sandboxMode}, evidence=${res.evidenceIds.length}`
+        `[pm-worker] Job ${job.id} completed — PR #${res.prNumber} (${res.approvalId}) commit=${res.commitSha.slice(0, 10)} files=${res.filesChanged.length}, mode=${res.sandboxMode}, evidence=${res.evidenceIds.length}`
       );
       return res;
     },
@@ -79,7 +88,10 @@ async function startWorker() {
 
   worker.on("failed", async (job, err) => {
     console.error(`[pm-worker] Job ${job?.id ?? "unknown"} failed:`, err.message);
-    if (job?.data?.workspaceId) {
+    // Only alert once the job has no retries left (or is unrecoverable).
+    const willRetry =
+      Boolean(job) && !(err instanceof UnrecoverableError) && (job?.attemptsMade ?? 0) < (job?.opts.attempts ?? 1);
+    if (job?.data?.workspaceId && !willRetry) {
       const tenant = withWorkspaceScope(job.data.workspaceId);
       await tenant.alerts
         .insert({

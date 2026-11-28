@@ -3,7 +3,9 @@ import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { encryptSecret, maskApiKey } from "@/lib/server/crypto";
 import { resolveWorkspaceVoiceEntitlement } from "@/lib/server/jarvis-voice";
+import { verifyProviderApiKey } from "@/lib/server/provider-verify";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const saveVoiceSchema = z.object({
   prefs: z
@@ -23,7 +25,12 @@ const saveVoiceSchema = z.object({
 });
 
 export async function GET() {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const entitlement = await resolveWorkspaceVoiceEntitlement(session.workspaceId);
   return NextResponse.json(entitlement);
 }
@@ -41,6 +48,11 @@ export async function POST(request: Request) {
 
     if (parsed.data.saveByokKey) {
       const { provider, apiKey } = parsed.data.saveByokKey;
+      const verification = await verifyProviderApiKey(provider, apiKey.trim());
+      if (!verification.ok) {
+        return NextResponse.json({ error: verification.error }, { status: 400 });
+      }
+      const existing = await tenant.providers.getByProvider(provider);
       const encryptedSecret = encryptSecret(apiKey.trim(), session.workspaceId);
       const maskedPreview = maskApiKey(apiKey.trim(), provider);
       await tenant.providers.upsert({
@@ -49,7 +61,7 @@ export async function POST(request: Request) {
         encryptedSecret,
         maskedPreview,
         accountEmail: null,
-        subscriptionPlan: `${provider} BYOK Voice`,
+        subscriptionPlan: existing?.subscriptionPlan ?? null,
         cliSessionStatus: "connected",
         expiresAt: null,
       });
@@ -73,6 +85,6 @@ export async function POST(request: Request) {
     const updated = await resolveWorkspaceVoiceEntitlement(session.workspaceId);
     return NextResponse.json({ ok: true, ...updated });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

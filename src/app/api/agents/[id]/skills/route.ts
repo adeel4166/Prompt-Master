@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const assignSkillSchema = z.object({
   skillId: z.string().min(1),
@@ -51,6 +52,6 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
 
     return NextResponse.json({ ok: true, agentId, skillId: skill.id, enabled: parsed.data.enabled });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

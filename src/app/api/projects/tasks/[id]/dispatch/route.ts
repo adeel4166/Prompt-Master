@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { requireSession } from "@/lib/server/auth";
 import { enqueueTaskExecution } from "@/lib/server/queue";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 /**
  * Dispatches a project task to the BullMQ Redis worker (`pm-task-execution`)
@@ -26,26 +27,34 @@ export async function POST(_request: Request, context: { params: Promise<{ id: s
       );
     }
 
-    const queued = await enqueueTaskExecution({
-      workspaceId: session.workspaceId,
-      projectId: task.projectId,
-      taskId: task.id,
-      triggeredBy: session.name,
-    });
-
+    // Mark in_progress BEFORE enqueueing so a fast pipeline failure (which resets the task to backlog)
+    // is not overwritten by this route.
     await tenant.projectTasks.update(task.id, {
       kanbanStage: "in_progress",
-      branchName: task.branchName || `agent/${task.id}`,
+      branchName: `agent/${task.id}`,
     });
+
+    let queued;
+    try {
+      queued = await enqueueTaskExecution({
+        workspaceId: session.workspaceId,
+        projectId: task.projectId,
+        taskId: task.id,
+        triggeredBy: session.name,
+      });
+    } catch (enqueueErr) {
+      await tenant.projectTasks.update(task.id, { kanbanStage: task.kanbanStage }).catch(() => {});
+      throw enqueueErr;
+    }
 
     return NextResponse.json({
       ok: true,
       taskId: task.id,
-      branchName: task.branchName || `agent/${task.id}`,
+      branchName: `agent/${task.id}`,
       jobId: queued.jobId,
       transport: queued.transport,
     });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

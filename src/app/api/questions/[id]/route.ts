@@ -3,6 +3,7 @@ import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { enqueueTaskExecution } from "@/lib/server/queue";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const answerSchema = z.object({ answer: z.string().min(1).max(2000) });
 
@@ -54,6 +55,6 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
 
     return NextResponse.json({ ok: true, id, reEnqueuedJobId });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

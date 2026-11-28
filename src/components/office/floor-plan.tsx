@@ -48,6 +48,15 @@ export function OfficeFloorPlan() {
         </div>
       </div>
 
+      {departments.length === 0 && (
+        <div className="rounded-xl border border-dashed border-border p-10 text-center text-xs text-muted-foreground">
+          No departments yet.{" "}
+          <Link href="/app/departments" className="font-medium text-primary hover:underline">
+            Create your first department
+          </Link>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
         {departments.map((dept) => {
           const roomAgents = agents.filter((a) => a.departmentId === dept.id);
@@ -78,7 +87,7 @@ export function OfficeFloorPlan() {
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() => toggleDepartmentPause(dept.id)}
+                    onClick={() => void toggleDepartmentPause(dept.id)}
                     aria-label={`${dept.paused ? "Resume" : "Pause"} ${dept.name} department`}
                     className="h-7 px-2.5 text-[11px]"
                   >
@@ -133,7 +142,7 @@ export function OfficeFloorPlan() {
                         {/* Desk monitor bar */}
                         <div className="mt-2.5 rounded-lg bg-muted/60 px-2.5 py-2">
                           <p className="line-clamp-2 text-[11px] leading-snug text-foreground/90">
-                            {agent.currentTask}
+                            {agent.currentTask || <span className="text-muted-foreground">No task in progress</span>}
                           </p>
                         </div>
 
@@ -144,7 +153,7 @@ export function OfficeFloorPlan() {
                               <AlertCircle className="h-3 w-3" /> Train
                             </span>
                           ) : (
-                            <span>Score {agent.score}</span>
+                            <span>Score {agent.score ?? "—"}</span>
                           )}
                         </div>
                       </Link>

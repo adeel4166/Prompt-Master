@@ -4,6 +4,7 @@ import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { enforceDepartmentQuota } from "@/lib/server/quota-guard";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const createDeptSchema = z.object({
   name: z.string().min(1).max(120),
@@ -13,7 +14,12 @@ const createDeptSchema = z.object({
 });
 
 export async function GET() {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const tenant = withWorkspaceScope(session.workspaceId);
   const departments = await tenant.departments.list();
   return NextResponse.json({ departments });
@@ -57,6 +63,6 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ ok: true, department: dept }, { status: 201 });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

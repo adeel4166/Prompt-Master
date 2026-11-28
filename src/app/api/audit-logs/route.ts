@@ -1,13 +1,19 @@
 import { NextResponse } from "next/server";
 import { requireSession } from "@/lib/server/auth";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 /**
  * IMMUTABLE APPEND-ONLY AUDIT LOG ENDPOINT (MySQL 8+)
  * Only GET is permitted. PUT, PATCH, and DELETE return 405 Method Not Allowed.
  */
 export async function GET() {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const tenant = withWorkspaceScope(session.workspaceId);
   const rows = await tenant.auditLogs.list({ limit: 200 });
 

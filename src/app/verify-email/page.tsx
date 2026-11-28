@@ -43,11 +43,7 @@ export default function VerifyEmailPage() {
       const res = await fetch("/api/auth/resend-otp", { method: "POST", body: JSON.stringify({}) });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to resend OTP");
-      setInfo(
-        data.devOtpPreview
-          ? `SMTP not configured locally — dev OTP code: ${data.devOtpPreview}`
-          : "A fresh 6-digit code has been sent to your email."
-      );
+      setInfo("A fresh 6-digit code has been sent to your email.");
     } catch (err) {
       setError((err as Error).message);
     } finally {

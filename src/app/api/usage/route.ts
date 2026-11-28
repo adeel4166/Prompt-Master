@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { requireSession } from "@/lib/server/auth";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
 import type { AIAuthMethod } from "@/lib/types";
+import { errorResponse } from "@/lib/server/http-errors";
 
 export async function GET(request: Request) {
   try {
@@ -47,8 +48,8 @@ export async function GET(request: Request) {
     return NextResponse.json({
       driver: tenant.driver,
       days,
-      monthlyBudgetUsd: ws?.monthlyBudgetUsd ?? 1200,
-      dailyTokenLimit: ws?.dailyTokenLimit ?? 5_000_000,
+      monthlyBudgetUsd: ws?.monthlyBudgetUsd ?? null,
+      dailyTokenLimit: ws?.dailyTokenLimit ?? null,
       totals: {
         ...totals,
         apiKeyCostUsd: Number(totals.apiKeyCostUsd.toFixed(4)),
@@ -56,6 +57,6 @@ export async function GET(request: Request) {
       logs: logs.slice(0, 100),
     });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

@@ -4,6 +4,7 @@ import { NextResponse } from "next/server";
 import { requireSession } from "@/lib/server/auth";
 import { saveGitHubInstallation } from "@/lib/server/github";
 import type { ConnectedRepoJson } from "@/lib/server/schema";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const OAUTH_STATE_COOKIE = "pm_gh_oauth_state";
 
@@ -68,7 +69,8 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: tokenData.error_description || "GitHub OAuth token exchange failed" }, { status: 400 });
     }
     const accessToken = tokenData.access_token;
-    let orgLogin = session.email.split("@")[0].replace(/[^a-zA-Z0-9-]/g, "") || "github-user";
+    let orgLogin = "";
+    let githubUserId = "";
     let repos: ConnectedRepoJson[] = [];
 
     const ghHeaders = {
@@ -79,13 +81,23 @@ export async function GET(request: Request) {
     };
     const [userRes, reposRes] = await Promise.all([
       fetch("https://api.github.com/user", { headers: ghHeaders }),
-      fetch("https://api.github.com/user/repos?sort=updated&per_page=30", { headers: ghHeaders }),
+      fetch("https://api.github.com/user/repos?sort=updated&per_page=100", { headers: ghHeaders }),
     ]);
-    if (userRes.ok) {
-      const u = (await userRes.json()) as { login?: string };
-      if (u.login) orgLogin = u.login;
+    if (!userRes.ok) {
+      return NextResponse.json({ error: `GitHub rejected the OAuth token (HTTP ${userRes.status}).` }, { status: 502 });
     }
-    if (reposRes.ok) {
+    {
+      const u = (await userRes.json()) as { login?: string; id?: number };
+      orgLogin = u.login ?? "";
+      githubUserId = u.id ? String(u.id) : "";
+    }
+    if (!orgLogin) {
+      return NextResponse.json({ error: "GitHub did not return the account login." }, { status: 502 });
+    }
+    if (!reposRes.ok) {
+      return NextResponse.json({ error: `Could not list GitHub repositories (HTTP ${reposRes.status}).` }, { status: 502 });
+    }
+    {
       const list = (await reposRes.json()) as { id: number; full_name: string; default_branch?: string; private?: boolean }[];
       repos = list.map((r) => ({
         id: String(r.id),
@@ -96,7 +108,7 @@ export async function GET(request: Request) {
     }
 
     await saveGitHubInstallation(session.workspaceId, {
-      installationId: `oauth-${Date.now().toString().slice(-6)}`,
+      installationId: `oauth-user-${githubUserId || orgLogin}`,
       org: orgLogin,
       accountType: "User",
       installationToken: accessToken,
@@ -111,6 +123,6 @@ export async function GET(request: Request) {
         : new URL("/app/connectors?github=connected", appBase);
     return NextResponse.redirect(dest);
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

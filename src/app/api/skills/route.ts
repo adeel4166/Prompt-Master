@@ -3,12 +3,14 @@ import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import {
   CURATED_STARTER_SKILLS,
+  SkillImportError,
   importSkillFromSource,
   parseSkillMarkdown,
   scanSkillSecurity,
   slugifySkillName,
 } from "@/lib/server/skills";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const createSkillSchema = z.discriminatedUnion("mode", [
   z.object({
@@ -26,12 +28,17 @@ const createSkillSchema = z.discriminatedUnion("mode", [
     description: z.string().min(3).max(500).optional(),
     category: z.enum(["engineering", "qa", "security", "devops", "design", "custom"]).default("custom"),
     skillMarkdown: z.string().min(10).max(100_000),
-    requiredTools: z.array(z.string()).default(["read_file", "patch_file"]),
+    requiredTools: z.array(z.string()).optional(),
   }),
 ]);
 
 export async function GET() {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const tenant = withWorkspaceScope(session.workspaceId);
   const [skills, assignments] = await Promise.all([
     tenant.workspaceSkills.list(),
@@ -117,7 +124,7 @@ export async function POST(request: Request) {
       sourceType: "custom",
       sourceRef: "custom://editor",
       skillMarkdown: parsed.data.skillMarkdown,
-      requiredToolsJson: parsed.data.requiredTools,
+      requiredToolsJson: parsed.data.requiredTools ?? fm.requiredTools ?? [],
       securityStatus: scan.status,
       version: fm.version || "1.0.0",
     });
@@ -131,6 +138,7 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ ok: true, skill, scan }, { status: 201 });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    const status = err instanceof SkillImportError ? 422 : 500;
+    return NextResponse.json({ error: (err as Error).message }, { status });
   }
 }

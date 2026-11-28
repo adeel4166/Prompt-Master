@@ -5,6 +5,7 @@ import { getMysqlDb } from "@/lib/server/db";
 import { getWorkspaceQuotaSnapshot } from "@/lib/server/quota-guard";
 import { paymentRequests, platformPlans, platformSettings } from "@/lib/server/schema";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 export async function GET() {
   try {
@@ -33,11 +34,7 @@ export async function GET() {
       maxDepartments: number;
       builtInVoiceEnabled: boolean;
       builtInVoiceCharLimit: number;
-    }[] = [
-      { id: "Free", monthlyPriceUsd: 0, storageQuotaGb: 5, maxAgents: 5, maxDepartments: 3, builtInVoiceEnabled: false, builtInVoiceCharLimit: 0 },
-      { id: "Pro", monthlyPriceUsd: 99, storageQuotaGb: 50, maxAgents: 20, maxDepartments: 10, builtInVoiceEnabled: true, builtInVoiceCharLimit: 50_000 },
-      { id: "Team", monthlyPriceUsd: 249, storageQuotaGb: 100, maxAgents: 60, maxDepartments: 25, builtInVoiceEnabled: true, builtInVoiceCharLimit: 250_000 },
-    ];
+    }[] = [];
     let paymentMethods: unknown[] = [];
     let requests: {
       id: string;
@@ -64,7 +61,7 @@ export async function GET() {
           .where(eq(paymentRequests.workspaceId, session.workspaceId))
           .orderBy(desc(paymentRequests.createdAt)),
       ]);
-      if (planRows.length > 0) plans = planRows;
+      plans = planRows;
       paymentMethods = (settingsRows[0]?.paymentMethodsConfig ?? []).filter((m) => m.enabled);
       requests = reqRows.map((r) => ({
         id: r.id,
@@ -109,10 +106,12 @@ export async function GET() {
         storageGb: inv.storageGb,
         apiTokensTotal: inv.apiTokensTotal,
         status: inv.status === "paid" ? "Paid" : "Upcoming",
-        plan: quota.plan,
+        // Plan billed on this invoice (recorded in the period label at approval time), not the current plan.
+        plan: inv.periodLabel.match(/^(Free|Pro|Team)\b/)?.[1] ?? null,
+        createdAt: inv.createdAt.toISOString(),
       })),
     });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

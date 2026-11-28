@@ -88,7 +88,14 @@ export async function enqueueTaskExecution(payload: TaskExecutionJobPayload): Pr
     }
   }
 
-  // Dev fallback when Redis daemon is not running locally
+  // Production deployments can forbid in-process execution so a Redis outage is visible, not masked.
+  if (process.env.REQUIRE_REDIS_QUEUE === "true") {
+    throw new Error(
+      `Task queue unavailable: cannot reach Redis at ${getRedisUrl()}. Start Redis / the pm-worker before dispatching tasks.`
+    );
+  }
+
+  // Redis unreachable: run the SAME real pipeline in-process (no simulation), logged as such.
   const localJobId = `local-${payload.taskId}-${Date.now()}`;
   await tenant.auditLogs.insert({
     actor: payload.triggeredBy,

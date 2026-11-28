@@ -45,7 +45,7 @@ npm run dev
 # Terminal 2 — Standalone BullMQ Worker (requires Redis)
 npm run worker:dev
 
-# Terminal 3 — 24/7 Discord Control Plane Bot (requires DISCORD_BOT_TOKEN)
+# Terminal 3 — 24/7 Discord bot pool (each workspace connects its own bot token in /app/discord)
 npm run bot:dev
 ```
 
@@ -61,13 +61,16 @@ sudo npm install -g pm2
 # 2. Clone & configure .env
 git clone <your-repo-url> /var/www/prompt-master
 cd /var/www/prompt-master
-cp .env.example .env   # fill DATABASE_URL, REDIS_URL, MASTER_ENCRYPTION_KEY, DISCORD_BOT_TOKEN
+cp .env.example .env   # fill DATABASE_URL, REDIS_URL, MASTER_ENCRYPTION_KEY, AUTH_SECRET (32+ chars), NEXT_PUBLIC_APP_URL
 
-# 3. Install dependencies, push MySQL schema, seed, and build
-npm ci
+# 3. Install dependencies, push MySQL schema, seed platform config, and build
+npm ci --include=dev
 npm run db:push
-npm run db:seed
+npm run db:seed          # plans + platform settings only (no demo data)
 npm run build
+
+# After signing up your own account, promote it to Platform Super Admin:
+SUPER_ADMIN_EMAIL=you@example.com npm run db:seed
 
 # 4. Launch all 3 services under PM2 (web + BullMQ worker + 24/7 Discord bot)
 pm2 start ecosystem.config.cjs

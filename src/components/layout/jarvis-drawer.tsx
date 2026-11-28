@@ -2,13 +2,13 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { Sparkles, Send, X, ArrowRight } from "lucide-react";
+import { Sparkles, Send, X, ArrowRight, Loader2 } from "lucide-react";
 import { useWorkspaceStore } from "@/lib/store";
 import { Button, Input } from "@/components/ui/primitives";
 import { cn } from "@/lib/utils";
 
 const QUICK_CHIPS = [
-  "Why is QA behind?",
+  "Which agents are stuck?",
   "Summarize pending approvals",
   "How is our token budget?",
   "Who needs training?",
@@ -19,11 +19,14 @@ export function JarvisDrawer() {
   const setOpen = useWorkspaceStore((s) => s.setJarvisOpen);
   const messages = useWorkspaceStore((s) => s.jarvisMessages);
   const send = useWorkspaceStore((s) => s.sendJarvisMessage);
+  const pending = useWorkspaceStore((s) => s.jarvisPending);
+  const departmentCount = useWorkspaceStore((s) => s.departments.length);
+  const hydrated = useWorkspaceStore((s) => s.hydratedFromServer);
   const [draft, setDraft] = useState("");
 
   const handleSend = (text: string) => {
-    if (!text.trim()) return;
-    send(text);
+    if (!text.trim() || pending) return;
+    void send(text);
     setDraft("");
   };
 
@@ -57,7 +60,11 @@ export function JarvisDrawer() {
               </div>
               <div>
                 <p className="text-sm font-semibold leading-tight">Jarvis · CEO Agent</p>
-                <p className="text-[11px] text-emerald-600 dark:text-emerald-400">Online · Watching 4 departments</p>
+                <p className="text-[11px] text-muted-foreground">
+                  {hydrated
+                    ? `Watching ${departmentCount} department${departmentCount === 1 ? "" : "s"}`
+                    : "Loading workspace..."}
+                </p>
               </div>
             </div>
             <button
@@ -71,6 +78,15 @@ export function JarvisDrawer() {
           </div>
 
           <div className="flex-1 space-y-3 overflow-y-auto p-4">
+            {messages.length === 0 && !pending && (
+              <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-xs text-muted-foreground">
+                <Sparkles className="h-5 w-5 text-primary/70" />
+                <p className="font-medium text-foreground">No messages yet</p>
+                <p className="max-w-[260px]">
+                  Ask Jarvis about your agents, approvals, budgets or blockers. Answers come from your live workspace.
+                </p>
+              </div>
+            )}
             {messages.map((m) => (
               <div key={m.id} className={cn("flex flex-col gap-1", m.sender === "user" ? "items-end" : "items-start")}>
                 <div
@@ -97,6 +113,13 @@ export function JarvisDrawer() {
                 </div>
               </div>
             ))}
+            {pending && (
+              <div className="flex items-start">
+                <div className="inline-flex items-center gap-2 rounded-2xl rounded-bl-sm bg-muted px-3.5 py-2.5 text-xs text-muted-foreground">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Jarvis is thinking...
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="border-t border-border bg-muted/30 p-3 space-y-2.5">

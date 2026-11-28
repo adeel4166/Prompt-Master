@@ -3,11 +3,18 @@ import { PRODUCT_NAME } from "@/lib/config";
 
 export interface MailSendResult {
   delivered: boolean;
-  provider: "resend" | "smtp" | "console_dev";
+  /**
+   * "none" = no mail transport configured (RESEND_API_KEY or SMTP_HOST/SMTP_USER/SMTP_PASS).
+   * "console_dev" is kept only for type compatibility with older callers; it is never returned —
+   * mail content (including OTP codes) is never printed to logs or echoed back to clients.
+   */
+  provider: "resend" | "smtp" | "none" | "console_dev";
   error?: string;
 }
 
-const DEFAULT_FROM = process.env.EMAIL_FROM || `${PRODUCT_NAME} <no-reply@promptmaster.io>`;
+function getFromAddress(): string | null {
+  return process.env.EMAIL_FROM?.trim() || null;
+}
 
 function wrapHtmlTemplate(title: string, bodyHtml: string): string {
   return `<!DOCTYPE html>
@@ -36,8 +43,12 @@ export async function sendMail(input: {
   html: string;
   text: string;
 }): Promise<MailSendResult> {
+  const from = getFromAddress();
   const resendKey = process.env.RESEND_API_KEY?.trim();
   if (resendKey) {
+    if (!from) {
+      return { delivered: false, provider: "resend", error: "EMAIL_FROM is not configured (must be a sender on a verified Resend domain)." };
+    }
     try {
       const res = await fetch("https://api.resend.com/emails", {
         method: "POST",
@@ -45,8 +56,9 @@ export async function sendMail(input: {
           Authorization: `Bearer ${resendKey}`,
           "Content-Type": "application/json",
         },
+        signal: AbortSignal.timeout(15_000),
         body: JSON.stringify({
-          from: DEFAULT_FROM,
+          from,
           to: [input.to],
           subject: input.subject,
           html: input.html,
@@ -55,7 +67,7 @@ export async function sendMail(input: {
       });
       if (res.ok) return { delivered: true, provider: "resend" };
       const errText = await res.text().catch(() => "");
-      return { delivered: false, provider: "resend", error: errText.slice(0, 200) };
+      return { delivered: false, provider: "resend", error: `Resend HTTP ${res.status}: ${errText.slice(0, 200)}` };
     } catch (err) {
       return { delivered: false, provider: "resend", error: (err as Error).message };
     }
@@ -65,6 +77,9 @@ export async function sendMail(input: {
   const smtpUser = process.env.SMTP_USER?.trim();
   const smtpPass = process.env.SMTP_PASS?.trim();
   if (smtpHost && smtpUser && smtpPass) {
+    if (!from) {
+      return { delivered: false, provider: "smtp", error: "EMAIL_FROM is not configured." };
+    }
     try {
       const port = Number(process.env.SMTP_PORT || 587);
       const transporter = nodemailer.createTransport({
@@ -74,7 +89,7 @@ export async function sendMail(input: {
         auth: { user: smtpUser, pass: smtpPass },
       });
       await transporter.sendMail({
-        from: DEFAULT_FROM,
+        from,
         to: input.to,
         subject: input.subject,
         html: input.html,
@@ -86,8 +101,11 @@ export async function sendMail(input: {
     }
   }
 
-  console.log(`[MAILER DEV PREVIEW] To: ${input.to} | Subject: ${input.subject}\n${input.text}`);
-  return { delivered: false, provider: "console_dev" };
+  return {
+    delivered: false,
+    provider: "none",
+    error: "No email transport configured: set RESEND_API_KEY or SMTP_HOST/SMTP_USER/SMTP_PASS (and EMAIL_FROM).",
+  };
 }
 
 export async function sendVerificationOtpEmail(to: string, name: string, code: string) {
@@ -109,7 +127,10 @@ export async function sendVerificationOtpEmail(to: string, name: string, code: s
 }
 
 export async function sendPasswordResetEmail(to: string, name: string, code: string) {
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
+  const appUrl = process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/, "");
+  if (!appUrl) {
+    return { delivered: false, provider: "none", error: "NEXT_PUBLIC_APP_URL is not configured; cannot build the reset link." } as MailSendResult;
+  }
   const html = wrapHtmlTemplate(
     `Reset your ${PRODUCT_NAME} password`,
     `<p>Hi <strong>${name}</strong>,</p>

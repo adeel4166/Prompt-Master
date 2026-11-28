@@ -8,6 +8,8 @@ function decodeSessionCookie(raw: string | undefined): {
   workspaceId?: string;
   isSuperAdmin?: boolean;
   emailVerified?: boolean;
+  totpEnabled?: boolean;
+  twoFactorVerified?: boolean;
   exp?: number;
 } | null {
   if (!raw) return null;
@@ -22,6 +24,8 @@ function decodeSessionCookie(raw: string | undefined): {
       workspaceId?: string;
       isSuperAdmin?: boolean;
       emailVerified?: boolean;
+      totpEnabled?: boolean;
+      twoFactorVerified?: boolean;
       exp?: number;
     };
     if (!parsed.userId) return null;
@@ -34,6 +38,23 @@ function decodeSessionCookie(raw: string | undefined): {
 
 export function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
+
+  // 0. API gate: return a clean 401 JSON for requests without a (non-expired) session cookie.
+  //    Route handlers still fully verify the signature and the DB session row.
+  if (pathname.startsWith("/api/")) {
+    if (pathname.startsWith("/api/auth/") || pathname === "/api/admin/auth/login" || pathname === "/api/admin/auth/logout") {
+      return NextResponse.next();
+    }
+    const isAdminApi = pathname.startsWith("/api/admin/");
+    const sess = decodeSessionCookie(request.cookies.get(isAdminApi ? ADMIN_SESSION_COOKIE : USER_SESSION_COOKIE)?.value);
+    if (!sess || (isAdminApi && !sess.isSuperAdmin)) {
+      return NextResponse.json({ error: isAdminApi ? "Super Admin session required." : "Not signed in." }, { status: 401 });
+    }
+    if (!isAdminApi && sess.totpEnabled && !sess.twoFactorVerified) {
+      return NextResponse.json({ error: "Two-factor verification required." }, { status: 401 });
+    }
+    return NextResponse.next();
+  }
 
   // 1. Dedicated Super Admin Portal (/admin/*) — completely isolated from tenant user sessions
   if (pathname.startsWith("/admin")) {
@@ -58,11 +79,16 @@ export function middleware(request: NextRequest) {
     if (userSession.emailVerified === false) {
       return NextResponse.redirect(new URL("/verify-email", request.url));
     }
+    if (userSession.totpEnabled && !userSession.twoFactorVerified) {
+      const loginUrl = new URL("/login", request.url);
+      loginUrl.searchParams.set("step", "2fa");
+      return NextResponse.redirect(loginUrl);
+    }
   }
 
   return NextResponse.next();
 }
 
 export const config = {
-  matcher: ["/app/:path*", "/onboarding/:path*", "/admin/:path*"],
+  matcher: ["/app/:path*", "/onboarding/:path*", "/admin/:path*", "/api/:path*"],
 };

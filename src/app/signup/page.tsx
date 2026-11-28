@@ -23,16 +23,14 @@ export default function SignUpPage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name, workspaceName: workspaceName.trim() || undefined, email, password }),
     });
-    const data = (await res.json().catch(() => ({}))) as { error?: string; redirectTo?: string; devOtpPreview?: string };
+    const data = (await res.json().catch(() => ({}))) as { error?: string; redirectTo?: string };
     if (!res.ok) {
       pushToast({ title: "Signup Failed", description: data.error ?? "Please check your details.", variant: "destructive" });
       return;
     }
     pushToast({
       title: "Verification Code Sent",
-      description: data.devOtpPreview
-        ? `Dev OTP Preview: ${data.devOtpPreview} (configure SMTP/Resend in .env for live email)`
-        : "Check your email for the 6-digit verification code.",
+      description: "Check your email for the 6-digit verification code.",
       variant: "success",
     });
     router.push(data.redirectTo || "/verify-email");

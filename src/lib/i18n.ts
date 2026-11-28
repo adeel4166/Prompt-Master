@@ -59,7 +59,7 @@ export const EN_STRINGS = {
     heroDesc:
       "Hire specialized AI departments, connect your GitHub and API keys, approve risky actions with 2FA, and control your virtual engineering office from one dashboard or Discord.",
     ctaStart: "Launch Your Office",
-    ctaDemo: "Open Live Demo",
+    ctaSignIn: "Sign In to Workspace",
   },
 } as const;
 

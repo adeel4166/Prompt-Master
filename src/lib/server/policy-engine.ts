@@ -61,6 +61,17 @@ const SECRET_PATTERNS: RegExp[] = [
   /sk-[a-zA-Z0-9]{20,}/g,
   /AIza[0-9A-Za-z_-]{20,}/g,
   /ghp_[a-zA-Z0-9]{20,}/g,
+  /gh[ousr]_[a-zA-Z0-9]{20,}/g,
+  /github_pat_[a-zA-Z0-9_]{20,}/g,
+  /xox[abposr]-[a-zA-Z0-9-]{10,}/g,
+  /https:\/\/hooks\.slack\.com\/services\/[A-Za-z0-9/_-]+/g,
+  /lin_(api|oauth)_[a-zA-Z0-9]{20,}/g,
+  /figd_[a-zA-Z0-9_-]{20,}/g,
+  /sntrys_[a-zA-Z0-9_=-]{20,}/g,
+  /AKIA[0-9A-Z]{16}/g,
+  /\b[MN][A-Za-z\d]{23,25}\.[\w-]{6}\.[\w-]{27,38}\b/g, // Discord bot tokens
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+  /\b(mysql2?|postgres(ql)?):\/\/[^\s:@/]+:[^\s@/]+@/gi, // credentials embedded in DB URIs
 ];
 
 export function redactSecrets(text: string): string {

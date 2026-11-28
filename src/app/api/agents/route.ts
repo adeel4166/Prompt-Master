@@ -4,6 +4,7 @@ import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { enforceAgentQuota } from "@/lib/server/quota-guard";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const createAgentSchema = z.object({
   name: z.string().min(1).max(120),
@@ -23,7 +24,12 @@ const createAgentSchema = z.object({
 });
 
 export async function GET() {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const tenant = withWorkspaceScope(session.workspaceId);
   const agents = await tenant.agents.list();
   return NextResponse.json({ agents });
@@ -63,9 +69,9 @@ export async function POST(request: Request) {
       model: parsed.data.model,
       credentialSource: parsed.data.credentialSource,
       level: parsed.data.level,
-      status: "working",
+      status: "idle",
       dailyTokenLimit: parsed.data.tokenLimit,
-      score: 90,
+      score: null,
       promptConfig5Layer,
       memory: [
         {
@@ -82,7 +88,7 @@ export async function POST(request: Request) {
       agentId,
       version: "v1.0.0",
       summary: "Initial 5-layer brief & firewall configuration",
-      score: 90,
+      score: null,
       snapshotJson: { model: parsed.data.model, promptConfig5Layer },
       active: true,
     });
@@ -107,6 +113,6 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ ok: true, agent }, { status: 201 });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

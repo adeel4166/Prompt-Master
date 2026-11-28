@@ -14,7 +14,7 @@ import {
   Select,
 } from "@/components/ui/primitives";
 import { AgentAvatar, StatusBadge } from "@/components/ui/status-ui";
-import { formatTokens } from "@/lib/utils";
+import { formatTokens, pct } from "@/lib/utils";
 import type { AgentStatus, ModelId } from "@/lib/types";
 
 export default function AgentsListPage() {
@@ -40,6 +40,7 @@ export default function AgentsListPage() {
   }, [agents, search, deptFilter, statusFilter, modelFilter]);
 
   const deptName = (id: string) => departments.find((d) => d.id === id)?.name ?? "—";
+  const modelOptions = useMemo(() => Array.from(new Set(agents.map((a) => a.model))).sort(), [agents]);
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -120,16 +121,29 @@ export default function AgentsListPage() {
             aria-label="Filter by model"
           >
             <option value="all">All Models</option>
-            <option value="claude-opus-4">claude-opus-4</option>
-            <option value="claude-sonnet-4">claude-sonnet-4</option>
-            <option value="claude-haiku-3.5">claude-haiku-3.5</option>
-            <option value="gpt-4.1">gpt-4.1</option>
-            <option value="gemini-2.5-pro">gemini-2.5-pro</option>
+            {modelOptions.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
           </Select>
         </div>
       </Card>
 
-      {filtered.length === 0 ? (
+      {agents.length === 0 ? (
+        <EmptyState
+          icon={<Plus className="h-5 w-5" />}
+          title="No agents yet"
+          description="Hire your first AI agent to start assigning tasks."
+          action={
+            <Link href="/app/create">
+              <Button size="sm">
+                <Plus className="h-4 w-4" /> Hire Agent
+              </Button>
+            </Link>
+          }
+        />
+      ) : filtered.length === 0 ? (
         <EmptyState
           icon={<Search className="h-5 w-5" />}
           title="No matching agents"
@@ -152,7 +166,7 @@ export default function AgentsListPage() {
       ) : view === "cards" ? (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {filtered.map((ag) => {
-            const pct = Math.round((ag.tokensUsed / ag.tokenLimit) * 100);
+            const usedPct = pct(ag.tokensUsed, ag.tokenLimit);
             return (
               <Card key={ag.id} className="flex flex-col justify-between p-4 transition-all hover:border-primary/40 hover:shadow-md">
                 <div className="space-y-3">
@@ -180,21 +194,23 @@ export default function AgentsListPage() {
                     )}
                   </div>
 
-                  <p className="line-clamp-2 rounded-lg bg-muted/40 p-2.5 text-xs text-foreground/90">{ag.currentTask}</p>
+                  <p className="line-clamp-2 rounded-lg bg-muted/40 p-2.5 text-xs text-foreground/90">
+                    {ag.currentTask || <span className="text-muted-foreground">No active task</span>}
+                  </p>
 
                   <div className="space-y-1">
                     <div className="flex justify-between text-[11px] text-muted-foreground">
-                      <span>Tokens today ({pct}%)</span>
+                      <span>Tokens today{ag.tokensUsed !== null ? ` (${usedPct}%)` : ""}</span>
                       <span>
                         {formatTokens(ag.tokensUsed)} / {formatTokens(ag.tokenLimit)}
                       </span>
                     </div>
-                    <Progress value={pct} className="h-1.5" />
+                    <Progress value={usedPct} className="h-1.5" />
                   </div>
                 </div>
 
                 <div className="mt-4 flex items-center justify-between border-t border-border pt-3">
-                  <span className="text-xs font-semibold">Brief Score: {ag.score}/100</span>
+                  <span className="text-xs font-semibold">Brief Score: {ag.score === null ? "not evaluated" : `${ag.score}/100`}</span>
                   <div className="flex items-center gap-1.5">
                     {ag.status === "working" ? (
                       <Button
@@ -256,7 +272,7 @@ export default function AgentsListPage() {
               </thead>
               <tbody className="divide-y divide-border">
                 {filtered.map((ag) => {
-                  const pct = Math.round((ag.tokensUsed / ag.tokenLimit) * 100);
+                  const usedPct = pct(ag.tokensUsed, ag.tokenLimit);
                   return (
                     <tr key={ag.id} className="hover:bg-accent/30">
                       <td className="px-4 py-3">
@@ -275,13 +291,13 @@ export default function AgentsListPage() {
                         <StatusBadge status={ag.status} />
                       </td>
                       <td className="px-4 py-3 font-mono text-[11px]">{ag.model}</td>
-                      <td className="px-4 py-3 font-semibold">{ag.score}/100</td>
+                      <td className="px-4 py-3 font-semibold">{ag.score === null ? "—" : `${ag.score}/100`}</td>
                       <td className="px-4 py-3 w-44">
                         <div className="flex justify-between text-[11px] mb-1">
                           <span>{formatTokens(ag.tokensUsed)}</span>
-                          <span className="text-muted-foreground">{pct}%</span>
+                          <span className="text-muted-foreground">{ag.tokensUsed !== null ? `${usedPct}%` : "—"}</span>
                         </div>
-                        <Progress value={pct} className="h-1.5" />
+                        <Progress value={usedPct} className="h-1.5" />
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="inline-flex items-center gap-1.5">

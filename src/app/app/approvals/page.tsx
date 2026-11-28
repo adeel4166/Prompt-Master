@@ -41,7 +41,7 @@ export default function ApprovalsPage() {
 
   const [statusTab, setStatusTab] = useState<"pending" | "resolved" | "all">("pending");
   const [riskFilter, setRiskFilter] = useState<ApprovalRisk | "all">("all");
-  const [selectedBundleIds, setSelectedBundleIds] = useState<string[]>(["APR-105", "APR-106"]);
+  const [selectedBundleIds, setSelectedBundleIds] = useState<string[]>([]);
 
   // Modals
   const [twoFaTarget, setTwoFaTarget] = useState<{ item: ApprovalItem; editedNotes?: string } | null>(null);
@@ -77,7 +77,7 @@ export default function ApprovalsPage() {
       setTwoFaError("");
       setTwoFaTarget({ item, editedNotes });
     } else {
-      approveItem(item.id, editedNotes);
+      void approveItem(item.id, editedNotes);
     }
   };
 
@@ -86,7 +86,7 @@ export default function ApprovalsPage() {
     if (!twoFaTarget) return;
     const code = twoFaCode.trim();
     if (!/^\d{6}$/.test(code)) {
-      setTwoFaError("Enter a valid 6-digit TOTP authenticator code (dev hint: 482910).");
+      setTwoFaError("Enter the 6-digit code from your authenticator app.");
       return;
     }
     const res = await approveItem(twoFaTarget.item.id, twoFaTarget.editedNotes, code);
@@ -155,7 +155,7 @@ export default function ApprovalsPage() {
           <CardHeader className="flex-row flex-wrap items-center justify-between gap-3 space-y-0 pb-3">
             <div className="flex items-center gap-2">
               <Layers className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-              <CardTitle>Bundled Approvals — Routine Quality Bundle ({pendingBundled.length})</CardTitle>
+              <CardTitle>Bundled Approvals ({pendingBundled.length})</CardTitle>
             </div>
             <Button
               size="sm"
@@ -163,7 +163,7 @@ export default function ApprovalsPage() {
               disabled={selectedBundleIds.filter((id) => pendingBundled.some((b) => b.id === id)).length === 0}
               onClick={() => {
                 const valid = selectedBundleIds.filter((id) => pendingBundled.some((b) => b.id === id));
-                batchApproveItems(valid);
+                void batchApproveItems(valid).then(() => setSelectedBundleIds([]));
               }}
             >
               <CheckSquare className="h-3.5 w-3.5" />
@@ -253,7 +253,8 @@ export default function ApprovalsPage() {
                         </div>
                         <h3 className="mt-1 text-base font-bold">{item.title}</h3>
                         <p className="text-xs text-muted-foreground">
-                          Requested by <span className="font-medium text-foreground">{agent?.name}</span> ({dept?.name}) ·{" "}
+                          Requested by <span className="font-medium text-foreground">{agent?.name ?? item.agentId}</span>
+                          {dept ? ` (${dept.name})` : ""} ·{" "}
                           {formatRelativeTime(item.createdAt)}
                         </p>
                       </div>
@@ -356,7 +357,7 @@ export default function ApprovalsPage() {
                         variant="outline"
                         onClick={() => {
                           setEditTarget(item);
-                          setEditNotes("Proceed with 10% canary and hold 20m before scaling.");
+                          setEditNotes("");
                         }}
                       >
                         <Pencil className="h-3.5 w-3.5" /> Edit & approve
@@ -414,7 +415,7 @@ export default function ApprovalsPage() {
               className="font-mono tracking-[0.35em] text-center text-base"
             />
             <p className="text-[11px] text-muted-foreground">
-              Enter your RFC 6238 TOTP code (non-production demo code: <span className="font-mono font-semibold">482910</span>).
+              Enter the current RFC 6238 TOTP code from the authenticator app enrolled in Settings → Security.
             </p>
             {twoFaError && <p className="text-xs text-rose-600">{twoFaError}</p>}
           </div>
@@ -440,14 +441,14 @@ export default function ApprovalsPage() {
           onSubmit={(e) => {
             e.preventDefault();
             if (!rejectTarget || !rejectReason.trim()) return;
-            rejectItem(rejectTarget.id, rejectReason.trim());
+            void rejectItem(rejectTarget.id, rejectReason.trim());
             setRejectTarget(null);
           }}
           className="space-y-4"
         >
           <Textarea
             required
-            placeholder="e.g. Wait until Tessa's checkout E2E specs pass in staging first."
+            placeholder="Why is this action being rejected?"
             value={rejectReason}
             onChange={(e) => setRejectReason(e.target.value)}
           />
@@ -473,14 +474,14 @@ export default function ApprovalsPage() {
           onSubmit={(e) => {
             e.preventDefault();
             if (!questionTarget || !questionText.trim()) return;
-            askApprovalQuestion(questionTarget.id, questionText.trim());
+            void askApprovalQuestion(questionTarget.id, questionText.trim());
             setQuestionTarget(null);
           }}
           className="space-y-4"
         >
           <Textarea
             required
-            placeholder="e.g. Have we verified rollback latency if the new index locks reads?"
+            placeholder="What do you need the agent to clarify?"
             value={questionText}
             onChange={(e) => setQuestionText(e.target.value)}
           />
@@ -503,14 +504,19 @@ export default function ApprovalsPage() {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            if (!editTarget) return;
+            if (!editTarget || !editNotes.trim()) return;
             const target = editTarget;
             setEditTarget(null);
-            handleApproveClick(target, editNotes.trim() || "Approved with owner constraints");
+            handleApproveClick(target, editNotes.trim());
           }}
           className="space-y-4"
         >
-          <Textarea value={editNotes} onChange={(e) => setEditNotes(e.target.value)} />
+          <Textarea
+            required
+            placeholder="Constraints or overrides the agent must follow when executing this action."
+            value={editNotes}
+            onChange={(e) => setEditNotes(e.target.value)}
+          />
           <div className="flex justify-end gap-2">
             <Button type="button" variant="outline" onClick={() => setEditTarget(null)}>
               Cancel

@@ -5,6 +5,8 @@ import { z } from "zod";
 import { getMysqlDb } from "@/lib/server/db";
 import { sendPasswordResetEmail } from "@/lib/server/mailer";
 import { emailVerifications, users } from "@/lib/server/schema";
+import { clientIp, rateLimit, tooManyRequests } from "@/lib/server/rate-limit";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const forgotSchema = z.object({
   email: z.string().email(),
@@ -12,6 +14,10 @@ const forgotSchema = z.object({
 
 export async function POST(request: Request) {
   try {
+    {
+      const wait = rateLimit(`auth/forgot-password:${clientIp(request)}`, 5, 15 * 60_000);
+      if (wait) return tooManyRequests(wait);
+    }
     const body = await request.json();
     const parsed = forgotSchema.safeParse(body);
     if (!parsed.success) {
@@ -47,9 +53,8 @@ export async function POST(request: Request) {
       delivered: mailRes.delivered,
       provider: mailRes.provider,
       message: "A 6-digit password reset code has been sent to your email.",
-      ...(mailRes.provider === "console_dev" ? { devOtpPreview: code } : {}),
     });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

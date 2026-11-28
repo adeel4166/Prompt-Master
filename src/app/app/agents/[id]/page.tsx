@@ -14,8 +14,6 @@ import {
   Brain,
   Cpu,
   Sliders,
-  Plus,
-  Trash2,
   RotateCcw,
   CheckCircle2,
   AlertTriangle,
@@ -32,11 +30,10 @@ import {
   Input,
   Progress,
   Select,
-  Textarea,
 } from "@/components/ui/primitives";
 import { AgentAvatar, StatusBadge } from "@/components/ui/status-ui";
 import { Dialog } from "@/components/ui/dialog";
-import { formatRelativeTime, formatTokens } from "@/lib/utils";
+import { formatMetric, formatRelativeTime, formatTokens, pct } from "@/lib/utils";
 import type { ModelId, CredentialSource } from "@/lib/types";
 
 export default function AgentProfilePage() {
@@ -51,9 +48,6 @@ export default function AgentProfilePage() {
   const updateAgentModel = useWorkspaceStore((s) => s.updateAgentModel);
   const updateAgentCredentialSource = useWorkspaceStore((s) => s.updateAgentCredentialSource);
   const updateAgentTokenLimit = useWorkspaceStore((s) => s.updateAgentTokenLimit);
-  const addAgentMemory = useWorkspaceStore((s) => s.addAgentMemory);
-  const updateAgentMemory = useWorkspaceStore((s) => s.updateAgentMemory);
-  const deleteAgentMemory = useWorkspaceStore((s) => s.deleteAgentMemory);
   const rollbackAgentVersion = useWorkspaceStore((s) => s.rollbackAgentVersion);
   const triggerAgentTraining = useWorkspaceStore((s) => s.triggerAgentTraining);
 
@@ -97,7 +91,10 @@ export default function AgentProfilePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ connectorId, enabled, allowedScopes }),
       });
-      if (res.ok) {
+      if (!res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        pushToast({ title: "Connector permissions not saved", description: data.error, variant: "destructive" });
+      } else {
         setAgentConnectors((prev) =>
           prev.map((c) => (c.id === connectorId ? { ...c, enabled, allowedScopes } : c))
         );
@@ -114,17 +111,12 @@ export default function AgentProfilePage() {
   const [inspectSkillId, setInspectSkillId] = useState<string | null>(null);
   const [modelModal, setModelModal] = useState(false);
   const [limitModal, setLimitModal] = useState(false);
-  const [selectedModel, setSelectedModel] = useState<ModelId>(agent?.model ?? "claude-sonnet-4");
+  const [selectedModel, setSelectedModel] = useState<ModelId>(agent?.model ?? "claude-sonnet-4-6");
+  const [savingModel, setSavingModel] = useState(false);
   const [selectedCredentialSource, setSelectedCredentialSource] = useState<CredentialSource>(
     agent?.credentialSource ?? "auto"
   );
-  const [limitDraft, setLimitDraft] = useState(String(agent?.tokenLimit ?? 400_000));
-
-  // Memory editing state
-  const [memKey, setMemKey] = useState("");
-  const [memValue, setMemValue] = useState("");
-  const [editingMemId, setEditingMemId] = useState<string | null>(null);
-  const [editingMemText, setEditingMemText] = useState("");
+  const [limitDraft, setLimitDraft] = useState(String(agent?.tokenLimit ?? ""));
 
   if (!agent) {
     return (
@@ -137,7 +129,8 @@ export default function AgentProfilePage() {
     );
   }
 
-  const tokenPct = Math.round((agent.tokensUsed / agent.tokenLimit) * 100);
+  const tokenPct = pct(agent.tokensUsed, agent.tokenLimit);
+  const fw = agent.firewall;
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -205,7 +198,7 @@ export default function AgentProfilePage() {
               <Square className="h-3.5 w-3.5" /> Stop
             </Button>
           )}
-          <Button size="sm" variant="outline" onClick={() => triggerAgentTraining(agent.id)}>
+          <Button size="sm" variant="outline" onClick={() => void triggerAgentTraining(agent.id)}>
             <GraduationCap className="h-3.5 w-3.5" /> Train
           </Button>
           <Button
@@ -236,8 +229,8 @@ export default function AgentProfilePage() {
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <Card className="p-4">
           <p className="text-[11px] text-muted-foreground">Brief Alignment Score</p>
-          <p className="mt-1 text-2xl font-bold">{agent.score}/100</p>
-          <Progress value={agent.score} barClassName={agent.score >= 85 ? "bg-emerald-500" : "bg-amber-500"} className="mt-2 h-1.5" />
+          <p className="mt-1 text-2xl font-bold">{agent.score === null ? "Not evaluated" : `${agent.score}/100`}</p>
+          <Progress value={agent.score ?? 0} barClassName={(agent.score ?? 0) >= 85 ? "bg-emerald-500" : "bg-amber-500"} className="mt-2 h-1.5" />
         </Card>
         <Card className="p-4">
           <p className="text-[11px] text-muted-foreground">Daily Token Budget</p>
@@ -248,13 +241,15 @@ export default function AgentProfilePage() {
           <Progress value={tokenPct} className="mt-2 h-1.5" />
         </Card>
         <Card className="p-4">
-          <p className="text-[11px] text-muted-foreground">Tasks Completed (30d)</p>
-          <p className="mt-1 text-2xl font-bold">{agent.tasksCompleted}</p>
-          <p className="mt-1 text-[11px] text-muted-foreground">Cache hit rate: {agent.cacheHitRate}%</p>
+          <p className="text-[11px] text-muted-foreground">Tasks Completed (project board)</p>
+          <p className="mt-1 text-2xl font-bold">{formatMetric(agent.tasksCompleted)}</p>
+          <p className="mt-1 text-[11px] text-muted-foreground">Cache hit rate today: {formatMetric(agent.cacheHitRate, "%")}</p>
         </Card>
         <Card className="p-4">
           <p className="text-[11px] text-muted-foreground">Current Assignment</p>
-          <p className="mt-1 line-clamp-2 text-xs font-medium leading-snug">{agent.currentTask}</p>
+          <p className="mt-1 line-clamp-2 text-xs font-medium leading-snug">
+            {agent.currentTask || <span className="text-muted-foreground">No active task</span>}
+          </p>
         </Card>
       </div>
 
@@ -480,15 +475,16 @@ export default function AgentProfilePage() {
             <CardContent className="space-y-4 text-xs">
               <div>
                 <p className="font-semibold text-muted-foreground uppercase text-[10px]">Purpose (Why this agent exists)</p>
-                <p className="mt-1 text-sm">{agent.brief.purpose}</p>
+                <p className="mt-1 text-sm">{agent.brief.purpose || <span className="text-muted-foreground">Not set</span>}</p>
               </div>
               <div>
                 <p className="font-semibold text-muted-foreground uppercase text-[10px]">Job Description</p>
-                <p className="mt-1 text-sm">{agent.brief.job}</p>
+                <p className="mt-1 text-sm">{agent.brief.job || <span className="text-muted-foreground">Not set</span>}</p>
               </div>
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.04] p-3.5">
                   <p className="font-semibold text-emerald-700 dark:text-emerald-300">Success Criteria (KPIs)</p>
+                  {agent.brief.kpis.length === 0 && <p className="mt-2 text-muted-foreground">No KPIs defined.</p>}
                   <ul className="mt-2 list-disc pl-4 space-y-1">
                     {agent.brief.kpis.map((k, i) => (
                       <li key={i}>{k}</li>
@@ -497,6 +493,7 @@ export default function AgentProfilePage() {
                 </div>
                 <div className="rounded-xl border border-rose-500/25 bg-rose-500/[0.04] p-3.5">
                   <p className="font-semibold text-rose-700 dark:text-rose-300">Boundaries (What NOT to do)</p>
+                  {agent.brief.boundaries.length === 0 && <p className="mt-2 text-muted-foreground">No boundaries defined.</p>}
                   <ul className="mt-2 list-disc pl-4 space-y-1">
                     {agent.brief.boundaries.map((b, i) => (
                       <li key={i}>{b}</li>
@@ -507,6 +504,7 @@ export default function AgentProfilePage() {
               <div>
                 <p className="font-semibold text-muted-foreground uppercase text-[10px] mb-1.5">Granted Tools</p>
                 <div className="flex flex-wrap gap-1.5">
+                  {agent.tools.length === 0 && <span className="text-muted-foreground">No tools granted in the brief.</span>}
                   {agent.tools.map((tool) => (
                     <Badge key={tool} variant="secondary">
                       {tool}
@@ -523,7 +521,9 @@ export default function AgentProfilePage() {
             </CardHeader>
             <CardContent className="space-y-2.5">
               {agent.history.length === 0 ? (
-                <p className="text-xs text-muted-foreground">No completed tasks yet.</p>
+                <p className="text-xs text-muted-foreground">
+                  No per-agent task history is available from the server yet. See Projects for assigned tasks.
+                </p>
               ) : (
                 agent.history.map((h) => (
                   <div key={h.id} className="rounded-lg border border-border p-3 text-xs space-y-1">
@@ -542,7 +542,14 @@ export default function AgentProfilePage() {
 
               <div className="mt-4 rounded-xl bg-muted/50 p-3 text-xs space-y-1.5">
                 <p className="font-semibold">HR Evaluator Notes</p>
-                <p className="text-muted-foreground">{agent.hrSummary}</p>
+                <p className="text-muted-foreground">{agent.hrSummary || "Not evaluated yet. Run an HR evaluation from Agent Health."}</p>
+                {agent.hrRecommendations.length > 0 && (
+                  <ul className="list-disc pl-4 text-muted-foreground">
+                    {agent.hrRecommendations.map((rec, i) => (
+                      <li key={i}>{rec}</li>
+                    ))}
+                  </ul>
+                )}
               </div>
             </CardContent>
           </Card>
@@ -550,113 +557,31 @@ export default function AgentProfilePage() {
       )}
 
       {tab === "memory" && (
-        <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
-          <Card className="lg:col-span-2">
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2">
-                <Brain className="h-4 w-4 text-primary" /> Editable Agent Memory
-              </CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              {agent.memory.length === 0 ? (
-                <p className="text-xs text-muted-foreground">No persistent memory items saved for this agent yet.</p>
-              ) : (
-                agent.memory.map((m) => (
-                  <div key={m.id} className="rounded-xl border border-border p-3.5 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold">{m.key}</span>
-                      <div className="flex items-center gap-2">
-                        <span className="text-[11px] text-muted-foreground">{formatRelativeTime(m.updatedAt)}</span>
-                        {editingMemId === m.id ? (
-                          <Button
-                            size="sm"
-                            onClick={() => {
-                              updateAgentMemory(agent.id, m.id, editingMemText);
-                              setEditingMemId(null);
-                            }}
-                            className="h-7 text-[11px]"
-                          >
-                            Save
-                          </Button>
-                        ) : (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => {
-                              setEditingMemId(m.id);
-                              setEditingMemText(m.value);
-                            }}
-                            className="h-7 text-[11px]"
-                          >
-                            Edit
-                          </Button>
-                        )}
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          aria-label="Delete memory entry"
-                          onClick={() => deleteAgentMemory(agent.id, m.id)}
-                          className="h-7 w-7 text-rose-500"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </Button>
-                      </div>
-                    </div>
-                    {editingMemId === m.id ? (
-                      <Textarea value={editingMemText} onChange={(e) => setEditingMemText(e.target.value)} />
-                    ) : (
-                      <p className="text-xs text-muted-foreground">{m.value}</p>
-                    )}
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <Brain className="h-4 w-4 text-primary" /> Agent Memory
+            </CardTitle>
+            <p className="text-xs text-muted-foreground">
+              Read-only: memory is written by the agent runtime. Editing memory from the dashboard is not supported by the server yet.
+            </p>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            {agent.memory.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No persistent memory items saved for this agent yet.</p>
+            ) : (
+              agent.memory.map((m) => (
+                <div key={m.id} className="rounded-xl border border-border p-3.5 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-bold">{m.key}</span>
+                    <span className="text-[11px] text-muted-foreground">{formatRelativeTime(m.updatedAt)}</span>
                   </div>
-                ))
-              )}
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader>
-              <CardTitle>Add Memory Rule</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!memKey.trim() || !memValue.trim()) return;
-                  addAgentMemory(agent.id, memKey.trim(), memValue.trim());
-                  setMemKey("");
-                  setMemValue("");
-                }}
-                className="space-y-3"
-              >
-                <div className="space-y-1">
-                  <label className="text-xs font-medium" htmlFor="mem-key">
-                    Memory Title
-                  </label>
-                  <Input
-                    id="mem-key"
-                    placeholder="e.g. Retry Policy"
-                    value={memKey}
-                    onChange={(e) => setMemKey(e.target.value)}
-                  />
+                  <p className="text-xs text-muted-foreground whitespace-pre-wrap">{m.value}</p>
                 </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-medium" htmlFor="mem-val">
-                    Instruction / Fact
-                  </label>
-                  <Textarea
-                    id="mem-val"
-                    placeholder="Write persistent rule or context..."
-                    value={memValue}
-                    onChange={(e) => setMemValue(e.target.value)}
-                  />
-                </div>
-                <Button type="submit" size="sm" className="w-full">
-                  <Plus className="h-3.5 w-3.5" /> Save to Memory
-                </Button>
-              </form>
-            </CardContent>
-          </Card>
-        </div>
+              ))
+            )}
+          </CardContent>
+        </Card>
       )}
 
       {tab === "replay" && (
@@ -665,6 +590,11 @@ export default function AgentProfilePage() {
             <CardTitle>Task Replay Timeline</CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
+            {agent.replayTimeline.length === 0 && (
+              <p className="text-xs text-muted-foreground">
+                No replay steps recorded for this agent yet. Sandbox run summaries are listed on the Office page.
+              </p>
+            )}
             {agent.replayTimeline.map((step, i) => {
               const Icon = step.status === "ok" ? CheckCircle2 : step.status === "warn" ? AlertTriangle : XCircle;
               const color =
@@ -700,6 +630,11 @@ export default function AgentProfilePage() {
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
+            {agent.versions.length === 0 && (
+              <p className="text-xs text-muted-foreground">
+                Version history is not exposed by the server yet. Approved training proposals are listed in the Training tab.
+              </p>
+            )}
             {agent.versions.map((v) => (
               <div key={v.version} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border p-4">
                 <div className="space-y-0.5">
@@ -713,7 +648,7 @@ export default function AgentProfilePage() {
                   </p>
                 </div>
                 {!v.active && (
-                  <Button size="sm" variant="outline" onClick={() => rollbackAgentVersion(agent.id, v.version)}>
+                  <Button size="sm" variant="outline" onClick={() => void rollbackAgentVersion(agent.id, v.version)}>
                     <RotateCcw className="h-3.5 w-3.5" /> Rollback to {v.version}
                   </Button>
                 )}
@@ -730,11 +665,16 @@ export default function AgentProfilePage() {
               <Shield className="h-4 w-4 text-emerald-500" /> Sandbox Firewall & Guardrail Policy
             </CardTitle>
           </CardHeader>
+          {!fw ? (
+            <CardContent className="text-xs text-muted-foreground">
+              Firewall policy is not available from the server yet. Policies are still enforced server-side on every sandbox run.
+            </CardContent>
+          ) : (
           <CardContent className="grid grid-cols-1 gap-4 sm:grid-cols-2 text-xs">
             <div className="rounded-xl border border-border p-4 space-y-2">
               <p className="font-semibold">Allowed Repositories</p>
               <div className="flex flex-wrap gap-1.5">
-                {agent.firewall.allowedRepos.map((repo) => (
+                {fw.allowedRepos.map((repo) => (
                   <Badge key={repo} variant="secondary" className="font-mono">
                     {repo}
                   </Badge>
@@ -743,19 +683,20 @@ export default function AgentProfilePage() {
             </div>
             <div className="rounded-xl border border-border p-4 space-y-1.5">
               <p className="font-semibold">Network & Sandbox Isolation</p>
-              <p className="text-muted-foreground">Mode: {agent.firewall.networkAccess}</p>
-              <p className="text-muted-foreground">PII Redaction: {agent.firewall.piiRedaction ? "Enforced" : "Off"}</p>
+              <p className="text-muted-foreground">Mode: {fw.networkAccess}</p>
+              <p className="text-muted-foreground">PII Redaction: {fw.piiRedaction ? "Enforced" : "Off"}</p>
             </div>
             <div className="rounded-xl border border-border p-4 space-y-1.5">
               <p className="font-semibold">Git & Release Restrictions</p>
-              <p className="text-muted-foreground">Direct merge to main: {agent.firewall.canMergeMain ? "Allowed" : "Blocked (Approval required)"}</p>
-              <p className="text-muted-foreground">Production deploy: {agent.firewall.canDeployProd ? "Allowed" : "Blocked (Red 2FA required)"}</p>
+              <p className="text-muted-foreground">Direct merge to main: {fw.canMergeMain ? "Allowed" : "Blocked (Approval required)"}</p>
+              <p className="text-muted-foreground">Production deploy: {fw.canDeployProd ? "Allowed" : "Blocked (Red 2FA required)"}</p>
             </div>
             <div className="rounded-xl border border-border p-4 space-y-1.5">
               <p className="font-semibold">Diff Blast Radius</p>
-              <p className="text-muted-foreground">Max files modified per PR: {agent.firewall.maxFilesPerPr}</p>
+              <p className="text-muted-foreground">Max files modified per PR: {fw.maxFilesPerPr}</p>
             </div>
           </CardContent>
+          )}
         </Card>
       )}
 
@@ -765,11 +706,13 @@ export default function AgentProfilePage() {
           <div className="space-y-1.5">
             <label className="text-xs font-semibold">Primary LLM Model</label>
             <Select value={selectedModel} onChange={(e) => setSelectedModel(e.target.value as ModelId)} className="w-full">
-              <option value="claude-opus-4">claude-opus-4 (Highest reasoning · Anthropic)</option>
-              <option value="claude-sonnet-4">claude-sonnet-4 (Balanced default · Anthropic)</option>
-              <option value="claude-haiku-3.5">claude-haiku-3.5 (Ultra-fast & low cost · Anthropic)</option>
-              <option value="gpt-4.1">gpt-4.1 (Flagship reasoning · OpenAI Codex)</option>
-              <option value="gemini-2.5-pro">gemini-2.5-pro (2M large context · Google)</option>
+              <option value="claude-opus-4">claude-opus-4 (Anthropic)</option>
+              <option value="claude-sonnet-4-6">claude-sonnet-4-6 (Anthropic)</option>
+              <option value="claude-sonnet-4">claude-sonnet-4 (Anthropic)</option>
+              <option value="claude-haiku-3.5">claude-haiku-3.5 (Anthropic)</option>
+              <option value="gpt-5-codex">gpt-5-codex (OpenAI)</option>
+              <option value="gpt-4.1">gpt-4.1 (OpenAI)</option>
+              <option value="gemini-2.5-pro">gemini-2.5-pro (Google)</option>
             </Select>
           </div>
 
@@ -830,13 +773,17 @@ export default function AgentProfilePage() {
               Cancel
             </Button>
             <Button
-              onClick={() => {
-                updateAgentModel(agent.id, selectedModel);
-                updateAgentCredentialSource(agent.id, selectedCredentialSource);
+              disabled={savingModel}
+              onClick={async () => {
+                setSavingModel(true);
+                if (selectedModel !== agent.model) await updateAgentModel(agent.id, selectedModel);
+                if (selectedCredentialSource !== agent.credentialSource)
+                  await updateAgentCredentialSource(agent.id, selectedCredentialSource);
+                setSavingModel(false);
                 setModelModal(false);
               }}
             >
-              Apply Model & Credential
+              {savingModel ? "Saving..." : "Apply Model & Credential"}
             </Button>
           </div>
         </div>
@@ -862,7 +809,7 @@ export default function AgentProfilePage() {
             <Button
               onClick={() => {
                 const n = Number(limitDraft);
-                if (n >= 50000) updateAgentTokenLimit(agent.id, n);
+                if (n >= 50000) void updateAgentTokenLimit(agent.id, n);
                 setLimitModal(false);
               }}
             >

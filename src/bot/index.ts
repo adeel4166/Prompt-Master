@@ -10,16 +10,31 @@ import {
   EmbedBuilder,
   Events,
   GatewayIntentBits,
+  PermissionFlagsBits,
   type ButtonInteraction,
   type ChatInputCommandInteraction,
 } from "discord.js";
+
+/**
+ * SECURITY: this pool must only ever log in with per-workspace bot tokens decrypted from
+ * `discord_connections`. Process-level Discord tokens (e.g. a host/platform bot token inherited from
+ * the PM2 environment) are stripped before anything else runs, and never loaded from .env, so
+ * discord.js can never pick them up implicitly (it reads process.env.DISCORD_TOKEN by default).
+ */
+const FORBIDDEN_ENV_TOKENS = ["DISCORD_TOKEN", "DISCORD_BOT_TOKEN", "BOT_TOKEN", "DISCORD_CLIENT_SECRET"];
+for (const key of FORBIDDEN_ENV_TOKENS) {
+  if (process.env[key]) {
+    console.warn(`[pm-bot-pool] Ignoring and removing process-level ${key}; only per-workspace tokens are used.`);
+  }
+  delete process.env[key];
+}
 
 // Auto-load .env when running standalone via `npm run bot:dev`
 const envPath = path.resolve(process.cwd(), ".env");
 if (fs.existsSync(envPath)) {
   for (const line of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
     const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
-    if (m && !process.env[m[1]]) {
+    if (m && !FORBIDDEN_ENV_TOKENS.includes(m[1]) && !process.env[m[1]]) {
       process.env[m[1]] = m[2].replace(/^["']|["']$/g, "");
     }
   }
@@ -33,7 +48,11 @@ import { enqueueTaskExecution } from "../lib/server/queue";
 import { discordConnections } from "../lib/server/schema";
 import { withWorkspaceScope } from "../lib/server/tenant-db";
 
-const APP_BASE_URL = process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/, "") || "http://localhost:3000";
+const APP_BASE_URL = process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/, "") ?? "";
+if (!APP_BASE_URL) {
+  console.error("[pm-bot-pool] NEXT_PUBLIC_APP_URL is not configured; dashboard links in Discord would be broken. Exiting.");
+  process.exit(1);
+}
 const POLL_INTERVAL_MS = 15_000;
 
 interface ManagedBotEntry {
@@ -44,6 +63,8 @@ interface ManagedBotEntry {
 }
 
 const activeClients = new Map<string, ManagedBotEntry>();
+/** Token hashes Discord rejected at login; not retried until the stored token changes (avoids invalid-login bans). */
+const rejectedTokenHashes = new Map<string, string>();
 
 function statusDot(status: string): string {
   if (status === "working") return "🟢";
@@ -79,7 +100,11 @@ async function handleSlashCommand(workspaceId: string, interaction: ChatInputCom
         { name: "Agents", value: `🟢 ${working} working · 🔴 ${stuck} stuck · ${ags.length} total`, inline: true },
         { name: "Approvals", value: `${pending.length} pending (${red} Red 2FA)`, inline: true },
         { name: "Usage", value: `${totalTokens.toLocaleString()} tok · $${apiSpend.toFixed(2)} API spend`, inline: true },
-        { name: "Sandboxes", value: `${activeSbx} active · ${ws?.storageUsedGb ?? 0}/${ws?.storageQuotaGb ?? 100} GB`, inline: true }
+        {
+          name: "Sandboxes",
+          value: `${activeSbx} active · ${ws ? `${ws.storageUsedGb}/${ws.storageQuotaGb} GB` : "storage —"}`,
+          inline: true,
+        }
       )
       .setTimestamp();
 
@@ -92,11 +117,17 @@ async function handleSlashCommand(workspaceId: string, interaction: ChatInputCom
     const title = interaction.options.getString("title", true).trim();
     const projs = await tenant.projects.list();
     const project =
-      projs.find((p) => p.id.toLowerCase() === projectQuery || p.name.toLowerCase().includes(projectQuery)) ??
-      projs[0];
+      projs.find((p) => p.id.toLowerCase() === projectQuery) ??
+      projs.find((p) => p.name.toLowerCase() === projectQuery) ??
+      projs.find((p) => p.name.toLowerCase().includes(projectQuery));
 
     if (!project) {
-      await interaction.reply({ content: "No projects found in this workspace.", ephemeral: true });
+      await interaction.reply({
+        content: projs.length
+          ? `No project matches "${projectQuery}". Available: ${projs.slice(0, 10).map((p) => p.name).join(", ")}`
+          : "No projects found in this workspace.",
+        ephemeral: true,
+      });
       return;
     }
 
@@ -205,20 +236,29 @@ async function handleButtonInteraction(workspaceId: string, interaction: ButtonI
     }
 
     if (action === "approve") {
-      await tenant.approvals.updateStatus(item.id, "approved", { twoFactorVerified: false });
       let mergeNote = "";
       if (item.source.repoFullName && item.source.prNumber) {
-        const merged = await mergeApprovedPullRequest({
-          workspaceId,
-          repoFullName: item.source.repoFullName,
-          prNumber: item.source.prNumber,
-          commitTitle: `${item.title} (Approved in Discord by ${interaction.user.tag})`,
-          actor,
-        });
-        if (item.source.taskId) {
-          await tenant.projectTasks.update(item.source.taskId, { kanbanStage: "done" });
+        // Merge first; only record the approval once GitHub confirms the merge.
+        try {
+          await mergeApprovedPullRequest({
+            workspaceId,
+            repoFullName: item.source.repoFullName,
+            prNumber: item.source.prNumber,
+            commitTitle: `${item.title} (Approved in Discord by ${interaction.user.tag})`,
+            actor,
+          });
+        } catch (err) {
+          await interaction.reply({
+            content: `⚠️ PR #${item.source.prNumber} could not be merged: ${(err as Error).message.slice(0, 300)}. Approval left pending.`,
+            ephemeral: true,
+          });
+          return;
         }
-        mergeNote = merged.merged ? ` & merged PR #${item.source.prNumber}` : "";
+        mergeNote = ` & merged PR #${item.source.prNumber}`;
+      }
+      await tenant.approvals.updateStatus(item.id, "approved", { twoFactorVerified: false });
+      if (mergeNote && item.source.taskId) {
+        await tenant.projectTasks.update(item.source.taskId, { kanbanStage: "done" });
       }
       await tenant.auditLogs.insert({ actor, action: "APPROVAL_APPROVED_DISCORD", target: `${item.id} — ${item.title}` });
       await interaction.update({ content: `✅ **APPROVED** by ${interaction.user.tag}${mergeNote}.`, components: [] });
@@ -246,6 +286,16 @@ async function spawnWorkspaceBot(workspaceId: string, guildId: string, token: st
   client.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.guildId !== guildId) return;
     try {
+      // Control actions (approve/reject, /task, /kill, agent toggles) are restricted to server managers.
+      const privileged =
+        interaction.isButton() ||
+        (interaction.isChatInputCommand() && ["task", "kill"].includes(interaction.commandName));
+      if (privileged && !interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+        if (interaction.isRepliable()) {
+          await interaction.reply({ content: "⛔ You need the **Manage Server** permission to control this workspace.", ephemeral: true });
+        }
+        return;
+      }
       if (interaction.isChatInputCommand()) {
         await handleSlashCommand(workspaceId, interaction);
       } else if (interaction.isButton()) {
@@ -261,6 +311,8 @@ async function spawnWorkspaceBot(workspaceId: string, guildId: string, token: st
     try {
       const conn = await withWorkspaceScope(workspaceId).discordConnections.get();
       if (!conn || conn.jarvisChannelId !== message.channelId) return;
+      // Jarvis can run control tools (pause agents, emergency off), so only server managers may use it.
+      if (!message.member?.permissions.has(PermissionFlagsBits.ManageGuild)) return;
       const reply = await askJarvisForWorkspace(workspaceId, `Discord:${message.author.tag}`, message.content);
       if ("startThread" in message && !message.hasThread) {
         const thread = await message.startThread({ name: `Jarvis: ${message.content.slice(0, 60) || "Briefing"}`, autoArchiveDuration: 60 });
@@ -276,6 +328,7 @@ async function spawnWorkspaceBot(workspaceId: string, guildId: string, token: st
   activeClients.set(workspaceId, { workspaceId, guildId, tokenHash, client });
   await client.login(token).catch((err) => {
     console.error(`[pm-bot-pool] Login failed for workspace ${workspaceId.slice(0, 8)}:`, (err as Error).message);
+    rejectedTokenHashes.set(workspaceId, tokenHash);
     activeClients.delete(workspaceId);
     client.destroy();
   });
@@ -299,14 +352,17 @@ async function syncBotPool() {
     if (!row.encryptedBotToken) continue;
     let token: string;
     try {
-      token = decryptSecret(row.encryptedBotToken, row.workspaceId);
-    } catch {
+      token = decryptSecret(row.encryptedBotToken, row.workspaceId).trim();
+    } catch (err) {
+      console.error(`[pm-bot-pool] Cannot decrypt bot token for workspace ${row.workspaceId.slice(0, 8)}:`, (err as Error).message);
       continue;
     }
-    if (!token || token.length < 25 || token.startsWith("dev_")) continue;
+    if (!token) continue;
 
-    desiredWorkspaceIds.add(row.workspaceId);
     const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
+    if (rejectedTokenHashes.get(row.workspaceId) === tokenHash) continue;
+    rejectedTokenHashes.delete(row.workspaceId);
+    desiredWorkspaceIds.add(row.workspaceId);
     const existing = activeClients.get(row.workspaceId);
 
     if (existing && existing.tokenHash === tokenHash && existing.guildId === row.guildId) {

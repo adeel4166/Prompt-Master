@@ -40,12 +40,14 @@ export async function resolveWorkspaceVoiceEntitlement(
     tenant.providers.list(),
   ]);
 
-  const planName = ws?.plan ?? "Team";
+  if (!ws) throw new Error("Workspace not found.");
+  const planName = ws.plan;
+  // Entitlements come only from the platform_plans configuration; a missing plan row grants nothing.
   const planRow = plans.find((p) => p.id === planName);
-  const planEnabled = planRow?.builtInVoiceEnabled ?? (planName !== "Free");
-  const planLimit = planRow?.builtInVoiceCharLimit ?? (planName === "Team" ? 250_000 : planName === "Pro" ? 50_000 : 0);
+  const planEnabled = planRow?.builtInVoiceEnabled ?? false;
+  const planLimit = planRow?.builtInVoiceCharLimit ?? 0;
 
-  const override = ws?.builtInVoiceOverride ?? "inherit";
+  const override = ws.builtInVoiceOverride ?? "inherit";
   let entitled = false;
   let entitlementSource: WorkspaceVoiceEntitlement["entitlementSource"] = "plan_locked";
 
@@ -60,11 +62,12 @@ export async function resolveWorkspaceVoiceEntitlement(
     entitlementSource = "plan_included";
   }
 
-  const charLimit = override === "enabled" && planLimit === 0 ? 50_000 : planLimit;
-  const charsUsed = ws?.builtInVoiceCharsUsed ?? 0;
+  // 0 = no character cap configured for this plan.
+  const charLimit = planLimit;
+  const charsUsed = ws.builtInVoiceCharsUsed ?? 0;
   const prefs: JarvisVoicePrefsJson = {
     ...DEFAULT_VOICE_PREFS,
-    ...(ws?.jarvisVoicePrefs ?? {}),
+    ...(ws.jarvisVoicePrefs ?? {}),
   };
 
   const voiceProviderIds: VoiceProviderId[] = ["elevenlabs", "deepgram", "cartesia", "openai"];
@@ -89,15 +92,10 @@ export async function resolveWorkspaceVoiceEntitlement(
   };
 }
 
-function isRealKey(key: string): boolean {
-  const t = key.trim();
-  return t.length >= 16 && !t.startsWith("seeded-") && !t.includes("••") && !t.includes("...");
-}
-
 export type SynthesizeResult =
   | { kind: "off" }
   | { kind: "audio"; buffer: Buffer; contentType: string; provider: string }
-  | { kind: "fallback"; fallback: "browser_tts"; text: string; reason: string };
+  | { kind: "error"; status: number; reason: string };
 
 export async function synthesizeJarvisSpeech(
   workspaceId: string,
@@ -121,18 +119,16 @@ export async function synthesizeJarvisSpeech(
   if (prefs.mode === "platform") {
     if (!ent.entitled) {
       return {
-        kind: "fallback",
-        fallback: "browser_tts",
-        text,
-        reason: "Built-in Platform Voice requires Pro/Team plan or Admin enablement.",
+        kind: "error",
+        status: 403,
+        reason: `Built-in Platform Voice is not included in the ${ent.plan} plan (or was disabled by an admin).`,
       };
     }
     if (ent.charLimit > 0 && ent.charsUsed + text.length > ent.charLimit) {
       return {
-        kind: "fallback",
-        fallback: "browser_tts",
-        text,
-        reason: "Monthly Built-in Platform Voice character limit reached.",
+        kind: "error",
+        status: 429,
+        reason: `Monthly Built-in Platform Voice character limit reached (${ent.charsUsed.toLocaleString()}/${ent.charLimit.toLocaleString()}).`,
       };
     }
 
@@ -141,11 +137,10 @@ export async function synthesizeJarvisSpeech(
       const rateStr = `${ratePct >= 0 ? "+" : ""}${ratePct}%`;
       const tts = new EdgeTTS(text, persona.id, { rate: rateStr });
       const result = await tts.synthesize();
-      const arrayBuf = await result.audio.arrayBuffer();
-      const buffer = Buffer.from(arrayBuf);
+      const buffer = Buffer.from(await result.audio.arrayBuffer());
 
       if (buffer.length < 100) {
-        return { kind: "fallback", fallback: "browser_tts", text, reason: "Empty Edge TTS audio buffer." };
+        return { kind: "error", status: 502, reason: "Edge TTS returned an empty audio buffer." };
       }
 
       await tenant.workspace.update({
@@ -160,44 +155,26 @@ export async function synthesizeJarvisSpeech(
 
       return { kind: "audio", buffer, contentType: "audio/mpeg", provider: "platform_edge_tts" };
     } catch (err) {
-      return {
-        kind: "fallback",
-        fallback: "browser_tts",
-        text,
-        reason: `Edge TTS unavailable: ${(err as Error).message.slice(0, 120)}`,
-      };
+      return { kind: "error", status: 502, reason: `Edge TTS failed: ${(err as Error).message.slice(0, 200)}` };
     }
   }
 
   // MODE 2: BYOK Voice Provider (ElevenLabs, Deepgram, Cartesia, OpenAI)
   const conn = await tenant.providers.getByProvider(prefs.provider);
-  if (!conn || conn.cliSessionStatus === "disconnected" || !conn.encryptedSecret) {
-    return {
-      kind: "fallback",
-      fallback: "browser_tts",
-      text,
-      reason: `No API key configured for ${prefs.provider}.`,
-    };
+  if (!conn || conn.cliSessionStatus === "disconnected" || !conn.encryptedSecret || conn.authMethod !== "api_key") {
+    return { kind: "error", status: 400, reason: `No ${prefs.provider} API key is connected for voice.` };
   }
 
   let apiKey = "";
   try {
-    apiKey = decryptSecret(conn.encryptedSecret, workspaceId);
+    apiKey = decryptSecret(conn.encryptedSecret, workspaceId).trim();
   } catch {
-    return { kind: "fallback", fallback: "browser_tts", text, reason: "Failed to decrypt voice API key." };
-  }
-
-  if (!isRealKey(apiKey)) {
-    return {
-      kind: "fallback",
-      fallback: "browser_tts",
-      text,
-      reason: `Demo/placeholder key for ${prefs.provider}; using browser TTS fallback.`,
-    };
+    return { kind: "error", status: 500, reason: `Failed to decrypt the ${prefs.provider} API key.` };
   }
 
   try {
     let audioRes: Response;
+    const signal = AbortSignal.timeout(30_000);
     if (prefs.provider === "openai") {
       audioRes = await fetch("https://api.openai.com/v1/audio/speech", {
         method: "POST",
@@ -209,6 +186,7 @@ export async function synthesizeJarvisSpeech(
           speed: prefs.speed,
           response_format: "mp3",
         }),
+        signal,
       });
     } else if (prefs.provider === "elevenlabs") {
       audioRes = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${persona.elevenVoice}`, {
@@ -219,12 +197,14 @@ export async function synthesizeJarvisSpeech(
           Accept: "audio/mpeg",
         },
         body: JSON.stringify({ text, model_id: "eleven_turbo_v2_5" }),
+        signal,
       });
     } else if (prefs.provider === "deepgram") {
       audioRes = await fetch(`https://api.deepgram.com/v1/speak?model=${persona.deepgramModel}&encoding=mp3`, {
         method: "POST",
         headers: { Authorization: `Token ${apiKey}`, "Content-Type": "application/json" },
         body: JSON.stringify({ text }),
+        signal,
       });
     } else {
       // Cartesia
@@ -241,19 +221,23 @@ export async function synthesizeJarvisSpeech(
           voice: { mode: "id", id: "a0e99841-438c-4a64-b679-ae501e7d6091" },
           output_format: { container: "mp3", bit_rate: 128000, sample_rate: 44100 },
         }),
+        signal,
       });
     }
 
     if (!audioRes.ok) {
+      const errBody = (await audioRes.text().catch(() => "")).slice(0, 200);
       return {
-        kind: "fallback",
-        fallback: "browser_tts",
-        text,
-        reason: `${prefs.provider} TTS returned HTTP ${audioRes.status}.`,
+        kind: "error",
+        status: 502,
+        reason: `${prefs.provider} TTS returned HTTP ${audioRes.status}${errBody ? `: ${errBody}` : ""}`,
       };
     }
 
     const buffer = Buffer.from(await audioRes.arrayBuffer());
+    if (buffer.length < 100) {
+      return { kind: "error", status: 502, reason: `${prefs.provider} TTS returned an empty audio buffer.` };
+    }
     await tenant.auditLogs.insert({
       actor: "Jarvis Voice Engine",
       action: `JARVIS_SPEAK_BYOK_${prefs.provider.toUpperCase()}`,
@@ -263,11 +247,6 @@ export async function synthesizeJarvisSpeech(
 
     return { kind: "audio", buffer, contentType: "audio/mpeg", provider: prefs.provider };
   } catch (err) {
-    return {
-      kind: "fallback",
-      fallback: "browser_tts",
-      text,
-      reason: `${prefs.provider} TTS error: ${(err as Error).message.slice(0, 120)}`,
-    };
+    return { kind: "error", status: 502, reason: `${prefs.provider} TTS request failed: ${(err as Error).message.slice(0, 200)}` };
   }
 }

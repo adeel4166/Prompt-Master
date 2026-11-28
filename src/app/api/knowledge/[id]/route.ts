@@ -3,6 +3,7 @@ import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { computeTextEmbedding } from "@/lib/server/knowledge-rag";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const patchDocSchema = z.object({
   title: z.string().min(1).max(200).optional(),
@@ -37,12 +38,17 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
 
     return NextResponse.json({ ok: true, doc: updated });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }
 
 export async function DELETE(_request: Request, context: { params: Promise<{ id: string }> }) {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const { id } = await context.params;
   const tenant = withWorkspaceScope(session.workspaceId);
   await tenant.knowledgeDocs.remove(id);

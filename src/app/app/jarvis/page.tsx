@@ -33,6 +33,7 @@ import { useWorkspaceStore } from "@/lib/store";
 import {
   JarvisVoiceSettingsModal,
   playJarvisSpeech,
+  setJarvisAudioListener,
   stopJarvisSpeech,
   type VoiceEntitlementState,
 } from "@/components/jarvis/voice-settings-modal";
@@ -98,33 +99,17 @@ export default function JarvisPage() {
   const approvals = useWorkspaceStore((s) => s.approvals);
   const questions = useWorkspaceStore((s) => s.questions);
   const alerts = useWorkspaceStore((s) => s.alerts);
-  const hydrateFromServer = useWorkspaceStore((s) => s.hydrateFromServer);
+  const refreshWorkspaceLive = useWorkspaceStore((s) => s.refreshWorkspaceLive);
+  const hydratedFromServer = useWorkspaceStore((s) => s.hydratedFromServer);
   const pushToast = useWorkspaceStore((s) => s.pushToast);
 
-  const [messages, setMessages] = useState<RichJarvisMessage[]>(() => [
-    {
-      id: "jarvis-init",
-      sender: "jarvis",
-      text: `J.A.R.V.I.S. Executive Kernel online for ${company.name}. All telemetry feeds are linked to MySQL. Tap the central core or press the microphone to issue voice commands, or type any operational directive below.`,
-      spokenReply: `Jarvis online for ${company.name}. All systems nominal. Tap the core or speak whenever you are ready.`,
-      timestamp: new Date().toISOString(),
-      executedActions: [
-        {
-          tool: "kernel.boot",
-          label: "Telemetry Linked",
-          status: "success",
-          detail: "MySQL + Voice Engine + Audit Ledger active",
-        },
-      ],
-      actionLink: { label: "Review Pending Approvals", href: "/app/approvals" },
-    },
-  ]);
+  const [messages, setMessages] = useState<RichJarvisMessage[]>([]);
 
   const [input, setInput] = useState("");
   const [suggestedFollowups, setSuggestedFollowups] = useState<string[]>([
     "Give me a full executive briefing",
-    "Pause all stuck agents",
-    "Create task: Optimize checkout Playwright E2E suite",
+    "Which agents are stuck right now and why?",
+    "How is our token budget and API spend today?",
   ]);
   const [coreState, setCoreState] = useState<JarvisCoreState>("idle");
   const [audioLevel, setAudioLevel] = useState(0);
@@ -181,17 +166,127 @@ export default function JarvisPage() {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, coreState]);
 
-  // Animate equalizer pulse while listening or speaking
-  useEffect(() => {
-    if (coreState !== "listening" && coreState !== "speaking" && coreState !== "thinking") {
-      setAudioLevel(0);
-      return;
+  // ── Real audio level metering (Web Audio AnalyserNode) ──
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const meterCleanupRef = useRef<(() => void) | null>(null);
+  const meterKindRef = useRef<"mic" | "speech" | null>(null);
+
+  const getAudioCtx = useCallback((): AudioContext | null => {
+    if (typeof window === "undefined") return null;
+    if (!audioCtxRef.current) {
+      const Ctx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctx) return null;
+      try {
+        audioCtxRef.current = new Ctx();
+      } catch {
+        return null;
+      }
     }
-    const timer = setInterval(() => {
-      setAudioLevel(0.25 + Math.random() * 0.75);
-    }, 130);
-    return () => clearInterval(timer);
-  }, [coreState]);
+    if (audioCtxRef.current.state === "suspended") void audioCtxRef.current.resume().catch(() => {});
+    return audioCtxRef.current;
+  }, []);
+
+  const stopMeter = useCallback(() => {
+    meterCleanupRef.current?.();
+    meterCleanupRef.current = null;
+    meterKindRef.current = null;
+  }, []);
+
+  /** Connects a source to a fresh AnalyserNode and publishes its RMS level (0..1) to the orb. */
+  const startMeter = useCallback(
+    (kind: "mic" | "speech", connect: (ctx: AudioContext, analyser: AnalyserNode) => (() => void) | null) => {
+      stopMeter();
+      const ctx = getAudioCtx();
+      if (!ctx) return;
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      let disconnect: (() => void) | null = null;
+      try {
+        disconnect = connect(ctx, analyser);
+      } catch {
+        disconnect = null;
+      }
+      if (!disconnect) return;
+      const buf = new Uint8Array(analyser.fftSize);
+      let raf = 0;
+      let last = 0;
+      const tick = (t: number) => {
+        analyser.getByteTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const v = (buf[i] - 128) / 128;
+          sum += v * v;
+        }
+        const rms = Math.sqrt(sum / buf.length);
+        if (t - last > 60) {
+          last = t;
+          setAudioLevel(Math.min(1, rms * 3.5));
+        }
+        raf = requestAnimationFrame(tick);
+      };
+      raf = requestAnimationFrame(tick);
+      meterKindRef.current = kind;
+      const detach = disconnect;
+      meterCleanupRef.current = () => {
+        cancelAnimationFrame(raf);
+        try {
+          detach();
+        } catch {}
+        setAudioLevel(0);
+      };
+    },
+    [getAudioCtx, stopMeter]
+  );
+
+  const meterMicStream = useCallback(
+    (stream: MediaStream, stopTracksOnDetach: boolean) => {
+      startMeter("mic", (ctx, analyser) => {
+        const src = ctx.createMediaStreamSource(stream);
+        src.connect(analyser);
+        return () => {
+          src.disconnect();
+          analyser.disconnect();
+          if (stopTracksOnDetach) stream.getTracks().forEach((tr) => tr.stop());
+        };
+      });
+    },
+    [startMeter]
+  );
+
+  // Meter Jarvis speech output: route each <audio> element through an analyser (only when the
+  // AudioContext is running, otherwise routing would silence playback).
+  useEffect(() => {
+    setJarvisAudioListener((el) => {
+      const ctx = getAudioCtx();
+      if (!ctx || ctx.state !== "running") return;
+      startMeter("speech", (c, analyser) => {
+        const src = c.createMediaElementSource(el);
+        src.connect(analyser);
+        analyser.connect(c.destination);
+        return () => {
+          src.disconnect();
+          analyser.disconnect();
+        };
+      });
+    });
+    return () => {
+      setJarvisAudioListener(null);
+      stopMeter();
+      void audioCtxRef.current?.close().catch(() => {});
+      audioCtxRef.current = null;
+    };
+  }, [getAudioCtx, startMeter, stopMeter]);
+
+  // Stop meters when their phase ends; without a live meter, derive a steady level from state.
+  useEffect(() => {
+    if (meterKindRef.current === "mic" && coreState !== "listening") stopMeter();
+    if (meterKindRef.current === "speech" && coreState !== "speaking") stopMeter();
+    if (!meterCleanupRef.current) {
+      setAudioLevel(coreState === "speaking" ? 0.55 : coreState === "listening" ? 0.35 : coreState === "thinking" ? 0.25 : 0);
+    }
+  }, [coreState, stopMeter]);
 
   const speakText = useCallback(
     async (text: string, autoRelisten = false) => {
@@ -218,6 +313,7 @@ export default function JarvisPage() {
       if (!clean) return;
 
       stopJarvisSpeech();
+      getAudioCtx();
       setInput("");
       setInterimTranscript("");
 
@@ -245,7 +341,7 @@ export default function JarvisPage() {
         if (actions.length > 0) {
           setRecentTools((prev) => [...actions, ...prev].slice(0, 8));
           // Re-hydrate live store so paused/resumed agents or new tasks reflect immediately
-          void hydrateFromServer();
+          void refreshWorkspaceLive();
         }
         if (Array.isArray(data.suggestedFollowups) && data.suggestedFollowups.length > 0) {
           setSuggestedFollowups(data.suggestedFollowups);
@@ -277,7 +373,7 @@ export default function JarvisPage() {
         });
       }
     },
-    [hydrateFromServer, pushToast, speakText, voiceState]
+    [getAudioCtx, refreshWorkspaceLive, pushToast, speakText, voiceState]
   );
 
   const stopListening = useCallback(() => {
@@ -296,6 +392,8 @@ export default function JarvisPage() {
 
   const startListening = useCallback(() => {
     if (typeof window === "undefined") return;
+    // Create/resume the AudioContext inside the user gesture so later metering/playback is allowed.
+    getAudioCtx();
 
     // 1. Check Secure Context first (HTTP LAN IPs like http://192.168.x.x:3000 block mic on mobile)
     if (!window.isSecureContext) {
@@ -360,6 +458,7 @@ export default function JarvisPage() {
             };
             mediaRecorderRef.current = recorder;
             recorder.start();
+            meterMicStream(stream, false);
             setCoreState("listening");
             setInterimTranscript("Recording voice... tap Stop Mic when finished");
           })
@@ -440,8 +539,22 @@ export default function JarvisPage() {
       recognition.start();
     } catch {
       setCoreState("idle");
+      return;
     }
-  }, [pushToast, sendCommand, speechLang]);
+    // SpeechRecognition exposes no audio stream, so open a parallel mic stream just for the level meter.
+    if (typeof navigator.mediaDevices?.getUserMedia === "function") {
+      navigator.mediaDevices
+        .getUserMedia({ audio: true })
+        .then((stream) => {
+          if (recognitionRef.current !== recognition) {
+            stream.getTracks().forEach((tr) => tr.stop());
+            return;
+          }
+          meterMicStream(stream, true);
+        })
+        .catch(() => {});
+    }
+  }, [getAudioCtx, meterMicStream, pushToast, sendCommand, speechLang]);
 
   const startListeningRef = useRef(startListening);
   startListeningRef.current = startListening;
@@ -479,7 +592,11 @@ export default function JarvisPage() {
   const redApprovals = pendingApprovals.filter((a) => a.risk === "red").length;
   const openQuestions = questions.filter((q) => q.status === "open");
   const activeAlerts = alerts.filter((a) => !a.resolved);
-  const todayCost = agents.reduce((sum, a) => sum + a.costTodayUsd, 0);
+  // Only show today's spend when every agent's cost is reported by the server.
+  const todayCost =
+    agents.length > 0 && agents.every((a) => a.costTodayUsd !== null)
+      ? agents.reduce((sum, a) => sum + (a.costTodayUsd ?? 0), 0)
+      : null;
   const todayTokenPct = Math.min(100, Math.round((company.todayTokens / Math.max(1, company.todayTokenLimit)) * 100));
 
   return (
@@ -508,10 +625,17 @@ export default function JarvisPage() {
                 <h1 className="font-mono text-lg sm:text-xl font-bold tracking-wider text-cyan-50">
                   J.A.R.V.I.S. <span className="text-cyan-400">//</span> EXECUTIVE AI CORE
                 </h1>
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  LIVE MYSQL LINK
-                </span>
+                {hydratedFromServer ? (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                    WORKSPACE SYNCED
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/30 bg-amber-500/15 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                    <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
+                    LOADING WORKSPACE
+                  </span>
+                )}
               </div>
               <p className="text-xs text-slate-400">
                 Autonomous CEO Agent for <span className="text-cyan-200 font-medium">{company.name}</span> · Two-Way Voice · Real Tool Execution
@@ -584,7 +708,7 @@ export default function JarvisPage() {
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-indigo-400/30 bg-indigo-500/15 px-2.5 font-mono text-[11px] text-indigo-200 hover:bg-indigo-500/25 transition-colors"
             >
               <MessageSquareMore className="h-3.5 w-3.5" />
-              {company.discordConnected ? "#jarvis-ceo" : "Link Discord"}
+              {company.discordConnected ? company.discordServer || "Discord" : "Link Discord"}
             </Link>
           </div>
         </div>
@@ -744,9 +868,9 @@ export default function JarvisPage() {
                 </span>
                 <button
                   type="button"
-                  onClick={() => void hydrateFromServer()}
+                  onClick={() => void refreshWorkspaceLive()}
                   className="rounded-md p-1 text-slate-400 hover:bg-cyan-500/10 hover:text-cyan-300"
-                  title="Sync Live MySQL Telemetry"
+                  title="Refresh workspace data"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
                 </button>
@@ -755,6 +879,15 @@ export default function JarvisPage() {
 
             {/* Conversation Stream */}
             <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+              {messages.length === 0 && coreState !== "thinking" && (
+                <div className="flex h-full flex-col items-center justify-center gap-2 py-16 text-center">
+                  <Sparkles className="h-6 w-6 text-cyan-400/70" />
+                  <p className="font-mono text-xs text-cyan-100">No messages yet.</p>
+                  <p className="max-w-xs text-[11px] text-slate-400">
+                    Type a directive below, tap the core to speak, or pick an Executive Protocol. Jarvis answers from your live workspace data.
+                  </p>
+                </div>
+              )}
               {messages.map((msg) => (
                 <div
                   key={msg.id}
@@ -849,7 +982,7 @@ export default function JarvisPage() {
                 <div className="flex justify-start">
                   <div className="inline-flex items-center gap-2.5 rounded-2xl border border-amber-400/30 bg-amber-500/10 px-4 py-2.5 font-mono text-xs text-amber-200">
                     <Cpu className="h-4 w-4 animate-spin text-amber-400" />
-                    Processing directive & querying live MySQL telemetry...
+                    Processing directive...
                   </div>
                 </div>
               )}
@@ -922,7 +1055,7 @@ export default function JarvisPage() {
                   ref={inputRef}
                   value={input}
                   onChange={(e) => setInput(e.target.value)}
-                  placeholder='Speak or type: "Pause Tessa", "Create task: Fix auth API", "Executive briefing"...'
+                  placeholder='Speak or type a directive, e.g. "Pause all stuck agents" or "Executive briefing"...'
                   aria-label="Ask Jarvis CEO"
                   className="h-11 flex-1 rounded-xl border border-cyan-500/25 bg-[#0c162d] px-4 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400/40"
                 />

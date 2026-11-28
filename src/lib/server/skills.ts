@@ -70,6 +70,13 @@ export const CURATED_STARTER_SKILLS: CuratedSkillTemplate[] = [
   },
 ];
 
+export class SkillImportError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SkillImportError";
+  }
+}
+
 export interface ParsedSkillFrontmatter {
   name: string;
   description: string;
@@ -117,6 +124,11 @@ export function parseSkillMarkdown(rawMarkdown: string, fallbackName = "Imported
     description: fields.description || body.trim().slice(0, 180).replace(/\s+/g, " ") || "Imported SKILL.md",
     category: validCats.includes(rawCat) ? rawCat : undefined,
     version: fields.version || "1.0.0",
+    requiredTools: (fields["allowed-tools"] || fields["required-tools"] || fields.tools || "")
+      .replace(/^\[|\]$/g, "")
+      .split(/[,\s]+/)
+      .map((t) => t.replace(/^["']|["']$/g, "").trim())
+      .filter(Boolean),
     body: body.trim(),
   };
 }
@@ -220,25 +232,39 @@ export async function importSkillFromSource(
 ): Promise<{ skill: MemoryWorkspaceSkillRow; scan: SkillSecurityScanResult; approvalId?: string }> {
   const { sourceType, rawUrls, fallbackSlug } = resolveImportTarget(input.sourceRef);
 
+  if (rawUrls.length === 0) {
+    throw new SkillImportError(
+      'Unsupported skill source. Use a GitHub URL to a SKILL.md (or its folder), or "npx skills add owner/repo [--skill name]". To paste your own SKILL.md use the custom editor.'
+    );
+  }
+
   let fetchedMarkdown: string | null = null;
+  const attempts: string[] = [];
   for (const url of rawUrls) {
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      const res = await fetch(url, { signal: AbortSignal.timeout(8000), redirect: "follow" });
       if (res.ok) {
         const text = await res.text();
         if (text.trim().length > 20) {
           fetchedMarkdown = text;
           break;
         }
+        attempts.push(`${url} (empty file)`);
+      } else {
+        attempts.push(`${url} (HTTP ${res.status})`);
       }
-    } catch {
-      // Try next candidate path
+    } catch (err) {
+      attempts.push(`${url} (${(err as Error).message})`);
     }
   }
 
-  const markdown =
-    fetchedMarkdown ??
-    `---\nname: ${fallbackSlug}\ndescription: Imported from ${input.sourceRef}\n---\n\n# ${fallbackSlug}\nImported reference: \`${input.sourceRef}\`\n\n- Follow repository coding standards and verify changes with tests.\n`;
+  if (!fetchedMarkdown) {
+    throw new SkillImportError(`Could not fetch a SKILL.md from ${input.sourceRef}. Tried: ${attempts.join("; ")}`);
+  }
+  if (fetchedMarkdown.length > 100_000) {
+    throw new SkillImportError("SKILL.md is larger than 100 KB and was not imported.");
+  }
+  const markdown = fetchedMarkdown;
 
   const parsed = parseSkillMarkdown(markdown, fallbackSlug);
   const scan = scanSkillSecurity(markdown);
@@ -252,20 +278,20 @@ export async function importSkillFromSource(
     sourceType,
     sourceRef: input.sourceRef.trim(),
     skillMarkdown: markdown,
-    requiredToolsJson: ["read_file", "patch_file"],
+    requiredToolsJson: parsed.requiredTools ?? [],
     securityStatus: scan.status,
     version: parsed.version || "1.0.0",
   });
 
   let approvalId: string | undefined;
   if (scan.status !== "verified") {
-    approvalId = `APR-${crypto.randomInt(200, 9999)}`;
+    approvalId = `APR-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
     const depts = await tenant.departments.list();
     const ags = await tenant.agents.list();
     await tenant.approvals.create({
       id: approvalId,
       agentId: ags[0]?.id ?? "system",
-      departmentId: depts[0]?.id ?? "dept-sec",
+      departmentId: depts[0]?.id ?? "system",
       title: `Review Imported Skill: ${skill.name} (${scan.status})`,
       risk: scan.status === "blocked" ? "red" : "yellow",
       status: "pending",
@@ -274,7 +300,7 @@ export async function importSkillFromSource(
         why: `Deterministic Security Scanner flagged ${scan.findings.length} finding(s).`,
         benefit: "Allows assigning this skill to workspace agents once verified.",
         riskDetail: scan.findings.join(" | "),
-        cost: "$0.00",
+        cost: "No direct cost",
       },
       source: {
         system: "FinOps Policy",

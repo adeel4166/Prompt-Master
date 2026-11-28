@@ -89,9 +89,10 @@ export function BillingUpgradePanel() {
   }
 
   const targetPlanCfg = data.plans.find((p) => p.id === selectedPlan);
-  const baseMonthly = targetPlanCfg?.monthlyPriceUsd ?? (selectedPlan === "Team" ? 249 : 99);
+  // Prices come only from the server plan config; null means "not configured" (rendered as —).
+  const baseMonthly = targetPlanCfg?.monthlyPriceUsd ?? null;
   const payableAmount =
-    billingCycle === "yearly" ? Number((baseMonthly * 12 * 0.8).toFixed(2)) : baseMonthly;
+    baseMonthly === null ? null : billingCycle === "yearly" ? Number((baseMonthly * 12 * 0.8).toFixed(2)) : baseMonthly;
   const activeMethod = data.paymentMethods.find((m) => m.id === methodId) ?? data.paymentMethods[0];
   const pendingReq = data.paymentRequests.find((r) => r.status === "pending");
 
@@ -308,8 +309,8 @@ export function BillingUpgradePanel() {
           <div className="grid grid-cols-2 gap-3">
             {(["Pro", "Team"] as const).map((tier) => {
               const cfg = data.plans.find((p) => p.id === tier);
-              const price = cfg?.monthlyPriceUsd ?? (tier === "Team" ? 249 : 99);
-              const display = billingCycle === "yearly" ? Math.round(price * 12 * 0.8) : price;
+              const price = cfg?.monthlyPriceUsd ?? null;
+              const display = price === null ? null : billingCycle === "yearly" ? Math.round(price * 12 * 0.8) : price;
               return (
                 <button
                   key={tier}
@@ -328,7 +329,9 @@ export function BillingUpgradePanel() {
                     </span>
                   </div>
                   <p className="text-[11px] text-muted-foreground mt-1">
-                    {cfg?.maxAgents ?? 20} agents · {cfg?.maxDepartments ?? 10} depts · {cfg?.storageQuotaGb ?? 50} GB · Built-in Voice
+                    {cfg
+                      ? `${cfg.maxAgents} agents · ${cfg.maxDepartments} depts · ${cfg.storageQuotaGb} GB`
+                      : "Plan limits not configured"}
                   </p>
                 </button>
               );
@@ -420,7 +423,7 @@ export function BillingUpgradePanel() {
             <Button type="button" variant="outline" onClick={() => setModalOpen(false)}>
               Cancel
             </Button>
-            <Button type="submit" disabled={submitting}>
+            <Button type="submit" disabled={submitting || payableAmount === null}>
               <CheckCircle2 className="h-3.5 w-3.5" />
               {submitting ? "Submitting..." : `Submit ${formatCurrency(payableAmount)} Proof`}
             </Button>

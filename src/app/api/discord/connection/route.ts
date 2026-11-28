@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
-import { encryptSecret } from "@/lib/server/crypto";
+import { decryptSecret, encryptSecret } from "@/lib/server/crypto";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const discordConfigSchema = z.object({
   guildId: z.string().min(4).max(64),
@@ -29,7 +30,12 @@ const SLASH_COMMANDS_PAYLOAD = [
 ];
 
 export async function GET() {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const tenant = withWorkspaceScope(session.workspaceId);
   const conn = await tenant.discordConnections.get();
   return NextResponse.json({
@@ -59,42 +65,68 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Invalid Discord configuration" }, { status: 400 });
     }
 
-    const rawToken = parsed.data.botToken?.trim();
-    let botUsername: string | null = null;
-    let commandsRegistered = false;
-
-    // Validate live Discord bot token & auto-register slash commands for this company's bot
-    if (rawToken && rawToken.length >= 25 && !rawToken.startsWith("dev_")) {
-      const meRes = await fetch("https://discord.com/api/v10/users/@me", {
-        headers: { Authorization: `Bot ${rawToken}` },
-      });
-      if (!meRes.ok) {
-        return NextResponse.json(
-          { error: "Discord rejected this bot token (/users/@me failed). Check your Bot Token in Discord Developer Portal." },
-          { status: 400 }
-        );
-      }
-      const me = (await meRes.json()) as { id?: string; username?: string };
-      botUsername = me.username ?? null;
-      const appId = parsed.data.clientId?.trim() || me.id;
-      if (appId) {
-        const regRes = await fetch(
-          `https://discord.com/api/v10/applications/${appId}/guilds/${parsed.data.guildId.trim()}/commands`,
-          {
-            method: "PUT",
-            headers: {
-              Authorization: `Bot ${rawToken}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify(SLASH_COMMANDS_PAYLOAD),
-          }
-        );
-        commandsRegistered = regRes.ok;
-      }
-    }
-
+    const rawToken = parsed.data.botToken?.trim().replace(/^Bot\s+/i, "") || "";
     const tenant = withWorkspaceScope(session.workspaceId);
     const existing = await tenant.discordConnections.get();
+
+    // Always verify the token that will be used (new one, or the stored one) against Discord.
+    let tokenToVerify = rawToken;
+    if (!tokenToVerify && existing?.encryptedBotToken) {
+      try {
+        tokenToVerify = decryptSecret(existing.encryptedBotToken, session.workspaceId);
+      } catch {
+        return NextResponse.json({ error: "Stored Discord bot token could not be decrypted. Paste the token again." }, { status: 400 });
+      }
+    }
+    if (!tokenToVerify) {
+      return NextResponse.json({ error: "A Discord Bot Token is required." }, { status: 400 });
+    }
+
+    const authHeaders = { Authorization: `Bot ${tokenToVerify}` };
+    const meRes = await fetch("https://discord.com/api/v10/users/@me", {
+      headers: authHeaders,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!meRes.ok) {
+      return NextResponse.json(
+        { error: `Discord rejected this bot token (/users/@me HTTP ${meRes.status}). Check the Bot Token in the Discord Developer Portal.` },
+        { status: 400 }
+      );
+    }
+    const me = (await meRes.json()) as { id?: string; username?: string };
+    const botUsername: string | null = me.username ?? null;
+
+    // The bot must actually be a member of the configured guild.
+    const guildId = parsed.data.guildId.trim();
+    const guildRes = await fetch(`https://discord.com/api/v10/guilds/${guildId}`, {
+      headers: authHeaders,
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!guildRes.ok) {
+      return NextResponse.json(
+        { error: `The bot cannot access guild ${guildId} (HTTP ${guildRes.status}). Invite the bot to that server first.` },
+        { status: 400 }
+      );
+    }
+
+    let commandsRegistered = false;
+    let commandsError: string | null = null;
+    const appId = parsed.data.clientId?.trim() || me.id;
+    if (appId) {
+      const regRes = await fetch(`https://discord.com/api/v10/applications/${appId}/guilds/${guildId}/commands`, {
+        method: "PUT",
+        headers: { ...authHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify(SLASH_COMMANDS_PAYLOAD),
+        signal: AbortSignal.timeout(10_000),
+      });
+      commandsRegistered = regRes.ok;
+      if (!regRes.ok) {
+        commandsError = `Slash command registration failed (HTTP ${regRes.status}): ${(await regRes.text().catch(() => "")).slice(0, 160)}`;
+      }
+    } else {
+      commandsError = "Could not determine the Discord application ID to register slash commands.";
+    }
+
     const encryptedBotToken = rawToken
       ? encryptSecret(rawToken, session.workspaceId)
       : existing?.encryptedBotToken ?? null;
@@ -108,20 +140,22 @@ export async function POST(request: Request) {
       updatesChannelId: parsed.data.updatesChannelId?.trim() || existing?.updatesChannelId || null,
       jarvisChannelId: parsed.data.jarvisChannelId?.trim() || existing?.jarvisChannelId || null,
       connected: true,
-      lastHeartbeatAt: new Date(),
+      // Heartbeat is written by the bot pool once the gateway session is actually online.
+      lastHeartbeatAt: existing?.lastHeartbeatAt ?? null,
     });
 
     await tenant.auditLogs.insert({
       actor: session.name,
       action: "DISCORD_BOT_CONFIGURED",
       target: `${saved.guildName} (${saved.guildId})`,
-      metadata: { botUsername, commandsRegistered, hasToken: Boolean(saved.encryptedBotToken) },
+      metadata: { botUsername, commandsRegistered, commandsError, hasToken: Boolean(saved.encryptedBotToken) },
     });
 
     return NextResponse.json({
       ok: true,
       botUsername,
       commandsRegistered,
+      commandsError,
       connection: {
         id: saved.id,
         guildId: saved.guildId,
@@ -135,12 +169,17 @@ export async function POST(request: Request) {
       },
     });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }
 
 export async function DELETE() {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const tenant = withWorkspaceScope(session.workspaceId);
   await tenant.discordConnections.disconnect();
   await tenant.auditLogs.insert({

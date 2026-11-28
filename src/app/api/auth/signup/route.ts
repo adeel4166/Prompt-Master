@@ -6,6 +6,7 @@ import { getMysqlDb } from "@/lib/server/db";
 import { sendVerificationOtpEmail } from "@/lib/server/mailer";
 import { emailVerifications } from "@/lib/server/schema";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { clientIp, rateLimit, tooManyRequests } from "@/lib/server/rate-limit";
 
 const signupSchema = z.object({
   name: z.string().min(1).max(120),
@@ -16,6 +17,10 @@ const signupSchema = z.object({
 
 export async function POST(request: Request) {
   try {
+    {
+      const wait = rateLimit(`auth/signup:${clientIp(request)}`, 5, 60 * 60_000);
+      if (wait) return tooManyRequests(wait);
+    }
     const body = await request.json();
     const parsed = signupSchema.safeParse(body);
     if (!parsed.success) {
@@ -74,7 +79,6 @@ export async function POST(request: Request) {
         requiresVerification: true,
         redirectTo: "/verify-email",
         mailProvider: mailRes.provider,
-        ...(mailRes.provider === "console_dev" ? { devOtpPreview: code } : {}),
         user: account,
       },
       { status: 201 }

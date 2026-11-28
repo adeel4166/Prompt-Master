@@ -3,6 +3,7 @@ import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { assertNotProtectedBranch, openPullRequestAndApproval } from "@/lib/server/github";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const createPrSchema = z.object({
   projectId: z.string().min(1),
@@ -58,6 +59,6 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ ok: true, ...res });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

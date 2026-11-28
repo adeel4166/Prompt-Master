@@ -30,11 +30,7 @@ export default function ForgotPasswordPage() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to send reset code");
-      setInfo(
-        data.devOtpPreview
-          ? `SMTP not configured locally — dev reset code: ${data.devOtpPreview}`
-          : data.message || "Reset code sent to your email."
-      );
+      setInfo(data.message || "If an account exists for this email, a reset code has been sent.");
       setStep("reset");
     } catch (err) {
       setError((err as Error).message);

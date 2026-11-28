@@ -20,36 +20,6 @@ export interface WorkspaceQuotaSnapshot {
   monthlyPriceUsd: number;
 }
 
-const DEFAULT_PLANS = {
-  Free: {
-    monthlyPriceUsd: 0,
-    storageQuotaGb: 5,
-    maxAgents: 5,
-    maxDepartments: 3,
-    monthlySandboxCap: 100,
-    builtInVoiceEnabled: false,
-    builtInVoiceCharLimit: 0,
-  },
-  Pro: {
-    monthlyPriceUsd: 99,
-    storageQuotaGb: 50,
-    maxAgents: 20,
-    maxDepartments: 10,
-    monthlySandboxCap: 1000,
-    builtInVoiceEnabled: true,
-    builtInVoiceCharLimit: 50_000,
-  },
-  Team: {
-    monthlyPriceUsd: 249,
-    storageQuotaGb: 100,
-    maxAgents: 60,
-    maxDepartments: 25,
-    monthlySandboxCap: 5000,
-    builtInVoiceEnabled: true,
-    builtInVoiceCharLimit: 250_000,
-  },
-} as const;
-
 export async function getWorkspaceQuotaSnapshot(workspaceId: string): Promise<WorkspaceQuotaSnapshot> {
   const tenant = withWorkspaceScope(workspaceId);
   const [ws, ags, depts] = await Promise.all([
@@ -58,30 +28,15 @@ export async function getWorkspaceQuotaSnapshot(workspaceId: string): Promise<Wo
     tenant.departments.list(),
   ]);
 
-  const plan = ws?.plan ?? "Free";
+  if (!ws) throw new Error("Workspace not found.");
+  const plan = ws.plan;
   const db = getMysqlDb();
-  let planRow: {
-    monthlyPriceUsd: number;
-    storageQuotaGb: number;
-    maxAgents: number;
-    maxDepartments: number;
-    monthlySandboxCap: number;
-    builtInVoiceEnabled: boolean;
-    builtInVoiceCharLimit: number;
-  } = { ...DEFAULT_PLANS[plan] };
-  if (db) {
-    const rows = await db.select().from(platformPlans).where(eq(platformPlans.id, plan)).limit(1);
-    if (rows[0]) {
-      planRow = {
-        monthlyPriceUsd: rows[0].monthlyPriceUsd,
-        storageQuotaGb: rows[0].storageQuotaGb,
-        maxAgents: rows[0].maxAgents,
-        maxDepartments: rows[0].maxDepartments,
-        monthlySandboxCap: rows[0].monthlySandboxCap,
-        builtInVoiceEnabled: rows[0].builtInVoiceEnabled,
-        builtInVoiceCharLimit: rows[0].builtInVoiceCharLimit,
-      };
-    }
+  if (!db) throw new Error("DATABASE_URL (MySQL) is required.");
+  const rows = await db.select().from(platformPlans).where(eq(platformPlans.id, plan)).limit(1);
+  const planRow = rows[0];
+  if (!planRow) {
+    // Fail closed: never enforce (or display) invented limits when the plan catalog is missing.
+    throw new Error(`Plan "${plan}" is not configured in platform_plans. A platform admin must configure plan limits.`);
   }
 
   const wsAny = ws as unknown as {
@@ -90,6 +45,7 @@ export async function getWorkspaceQuotaSnapshot(workspaceId: string): Promise<Wo
     planExpiresAt?: Date | null;
     builtInVoiceOverride?: "inherit" | "enabled" | "disabled";
     builtInVoiceCharsUsed?: number;
+    maxAgents?: number;
   };
 
   const voiceEnabled =
@@ -105,11 +61,12 @@ export async function getWorkspaceQuotaSnapshot(workspaceId: string): Promise<Wo
     billingCycle: wsAny?.billingCycle ?? "monthly",
     planExpiresAt: wsAny?.planExpiresAt ? new Date(wsAny.planExpiresAt).toISOString() : null,
     agentsUsed: ags.length,
-    maxAgents: planRow.maxAgents,
+    // Per-workspace limit (set from the plan on upgrade, adjustable by a platform admin).
+    maxAgents: wsAny.maxAgents ?? planRow.maxAgents,
     departmentsUsed: depts.length,
     maxDepartments: planRow.maxDepartments,
-    storageUsedGb: ws?.storageUsedGb ?? 0,
-    storageQuotaGb: ws?.storageQuotaGb ?? planRow.storageQuotaGb,
+    storageUsedGb: ws.storageUsedGb,
+    storageQuotaGb: ws.storageQuotaGb,
     voiceCharsUsed: wsAny?.builtInVoiceCharsUsed ?? 0,
     voiceCharLimit: planRow.builtInVoiceCharLimit,
     builtInVoiceEnabled: voiceEnabled,

@@ -20,7 +20,6 @@ import { useWorkspaceStore } from "@/lib/store";
 import { PRODUCT_NAME, PRODUCT_SHORT_NAME } from "@/lib/config";
 import { copy } from "@/lib/i18n";
 import { Badge, Button, Card, CardContent } from "@/components/ui/primitives";
-import { StatusDot } from "@/components/ui/status-ui";
 
 const FEATURES = [
   {
@@ -61,7 +60,7 @@ const PLANS = [
     price: "$0",
     period: "forever",
     desc: "Try your first virtual AI squad on a side project.",
-    limits: "Up to 5 agents · 5 GB sandbox storage · 2 departments",
+    limits: "Up to 5 agents · 5 GB sandbox storage · 3 departments",
     features: [
       "Bring your own Claude / OpenAI / Gemini keys",
       "GitHub PR workflow & quality gates",
@@ -79,9 +78,8 @@ const PLANS = [
     limits: "Up to 20 agents · 50 GB sandbox storage · 10 departments",
     features: [
       "Everything in Free",
-      "Built-in Jarvis Neural Voice (50k chars/mo)",
-      "Discord Control bot + interactive approvals",
-      "HR Evaluator & golden-task agent training",
+      "Built-in Jarvis voice (50k chars/mo)",
+      "Higher agent, department and storage limits",
     ],
     cta: "Start Pro Plan",
     highlight: true,
@@ -94,13 +92,20 @@ const PLANS = [
     limits: "Up to 60 agents · 100 GB sandbox storage · 25 departments",
     features: [
       "Everything in Pro",
-      "Built-in Jarvis Neural Voice (250k chars/mo)",
-      "RBAC roles (Owner / Admin / Approver / Viewer)",
-      "Mandatory 2FA on Red actions + immutable Audit Log",
+      "Built-in Jarvis voice (250k chars/mo)",
+      "Highest agent, department and storage limits",
     ],
     cta: "Launch Team Office",
     highlight: false,
   },
+];
+
+// Mirrors the default plan limits enforced by src/lib/server/quota-guard.ts and /api/billing.
+const PLAN_LIMIT_ROWS: { label: string; values: [string, string, string] }[] = [
+  { label: "AI Agents", values: ["Up to 5", "Up to 20", "Up to 60"] },
+  { label: "Departments", values: ["3", "10", "25"] },
+  { label: "Sandbox Storage", values: ["5 GB", "50 GB", "100 GB"] },
+  { label: "Built-in Jarvis Voice", values: ["—", "50k chars/mo", "250k chars/mo"] },
 ];
 
 const FAQS = [
@@ -187,7 +192,7 @@ export default function LandingPage() {
               </Link>
               <Link href="/login">
                 <Button size="lg" variant="outline">
-                  Sign In to Workspace
+                  {copy.marketing.ctaSignIn}
                 </Button>
               </Link>
             </div>
@@ -198,41 +203,31 @@ export default function LandingPage() {
             </div>
           </div>
 
-          {/* Live Virtual Office Preview Card */}
+          {/* What a workspace gives you (product capabilities, no sample data) */}
           <Card className="overflow-hidden border-primary/25 shadow-xl">
             <div className="flex items-center justify-between border-b border-border bg-muted/50 px-4 py-3 text-xs">
-              <span className="font-semibold">NovaCraft AI Studio · Live Floor Plan</span>
-              <Badge variant="green">8 Working · 2 Stuck</Badge>
+              <span className="font-semibold">Inside your private workspace</span>
+              <Badge variant="outline">What you control</Badge>
             </div>
             <CardContent className="p-5 space-y-4">
               <div className="rounded-xl border border-primary/25 bg-primary/[0.05] p-3.5 text-xs">
                 <p className="font-bold text-primary flex items-center gap-1.5">
-                  <Sparkles className="h-3.5 w-3.5" /> CEO Jarvis Briefing
+                  <Sparkles className="h-3.5 w-3.5" /> CEO Jarvis Briefings
                 </p>
                 <p className="mt-1 text-foreground/90">
-                  &ldquo;Engineering opened PR #421 cleanly. QA is behind on checkout fixtures — Training TRN-201 is ready (+14 pts). 6 approvals waiting.&rdquo;
+                  Ask Jarvis about your own agents, approvals, budgets and blockers — answers are generated from your live workspace data.
                 </p>
               </div>
               <div className="grid grid-cols-2 gap-3 text-xs">
                 {[
-                  { room: "Engineering", health: "green" as const, agents: [{ n: "Aria", s: "working" as const }, { n: "Devon", s: "working" as const }, { n: "Lin", s: "working" as const }] },
-                  { room: "QA", health: "red" as const, agents: [{ n: "Tessa", s: "stuck" as const }, { n: "Noah", s: "working" as const }, { n: "Chloe", s: "stopped" as const }] },
-                  { room: "DevOps", health: "yellow" as const, agents: [{ n: "Knox", s: "working" as const }, { n: "Rhea", s: "stuck" as const }, { n: "Omar", s: "idle" as const }] },
-                  { room: "Design", health: "green" as const, agents: [{ n: "Mira", s: "working" as const }, { n: "Jules", s: "working" as const }, { n: "Elena", s: "idle" as const }] },
+                  { title: "Departments", desc: "Rooms with their own purpose, budget and daily token cap." },
+                  { title: "Agents", desc: "5-layer briefs, model choice, credential source and live status." },
+                  { title: "Approvals", desc: "Green / Yellow / Red risk tiers, 2FA on Red actions." },
+                  { title: "Usage & HR", desc: "Real token and cost logs, evaluations and training proposals." },
                 ].map((r) => (
-                  <div key={r.room} className="rounded-xl border border-border bg-card p-3 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold">{r.room}</span>
-                      <Badge variant={r.health} className="px-1.5 py-0 text-[10px]">{r.health}</Badge>
-                    </div>
-                    <div className="space-y-1">
-                      {r.agents.map((a) => (
-                        <div key={a.n} className="flex items-center justify-between text-[11px] text-muted-foreground">
-                          <span>{a.n}</span>
-                          <StatusDot status={a.s} />
-                        </div>
-                      ))}
-                    </div>
+                  <div key={r.title} className="rounded-xl border border-border bg-card p-3 space-y-1">
+                    <span className="font-bold">{r.title}</span>
+                    <p className="text-[11px] text-muted-foreground">{r.desc}</p>
                   </div>
                 ))}
               </div>
@@ -252,7 +247,7 @@ export default function LandingPage() {
           <div className="text-center max-w-2xl mx-auto">
             <h2 className="text-2xl font-bold tracking-tight sm:text-3xl">How it works in 3 steps</h2>
             <p className="mt-2 text-sm text-muted-foreground">
-              Go from zero to a supervised multi-department AI software house in under five minutes.
+              Go from zero to a supervised multi-department AI software house in a single onboarding flow.
             </p>
           </div>
 
@@ -332,7 +327,6 @@ export default function LandingPage() {
                 <div className="space-y-4">
                   <div className="flex items-center justify-between">
                     <h3 className="text-lg font-bold">{plan.name}</h3>
-                    {plan.highlight && <Badge variant="default">Most Popular</Badge>}
                   </div>
                   <div className="flex items-baseline gap-1">
                     <span className="text-3xl font-extrabold">{plan.price}</span>
@@ -352,7 +346,7 @@ export default function LandingPage() {
                   </ul>
                 </div>
 
-                <Link href="/onboarding" className="mt-6 block">
+                <Link href="/signup" className="mt-6 block">
                   <Button variant={plan.highlight ? "default" : "outline"} className="w-full">
                     {plan.cta}
                   </Button>
@@ -368,42 +362,25 @@ export default function LandingPage() {
                 <thead className="border-b border-border bg-muted/50 text-[11px] uppercase text-muted-foreground">
                   <tr>
                     <th className="px-5 py-3">Plan Limits & Capabilities</th>
-                    <th className="px-5 py-3">Free ($0)</th>
-                    <th className="px-5 py-3 text-primary">Pro ($49/mo)</th>
-                    <th className="px-5 py-3">Team ($149/mo)</th>
+                    {PLANS.map((p) => (
+                      <th key={p.name} className={`px-5 py-3 ${p.highlight ? "text-primary" : ""}`}>
+                        {p.name} ({p.price}
+                        {p.period === "/month" ? "/mo" : ""})
+                      </th>
+                    ))}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
-                  <tr>
-                    <td className="px-5 py-3 font-medium">Active AI Agents</td>
-                    <td className="px-5 py-3 text-muted-foreground">Up to 5</td>
-                    <td className="px-5 py-3 font-semibold">Up to 12</td>
-                    <td className="px-5 py-3 font-semibold">Up to 25</td>
-                  </tr>
-                  <tr>
-                    <td className="px-5 py-3 font-medium">Isolated Sandbox Storage</td>
-                    <td className="px-5 py-3 text-muted-foreground">5 GB</td>
-                    <td className="px-5 py-3 font-semibold">30 GB</td>
-                    <td className="px-5 py-3 font-semibold">100 GB</td>
-                  </tr>
-                  <tr>
-                    <td className="px-5 py-3 font-medium">Departments / Rooms</td>
-                    <td className="px-5 py-3 text-muted-foreground">2</td>
-                    <td className="px-5 py-3">5</td>
-                    <td className="px-5 py-3 font-semibold">Unlimited</td>
-                  </tr>
-                  <tr>
-                    <td className="px-5 py-3 font-medium">Discord Control & Interactive Approvals</td>
-                    <td className="px-5 py-3 text-muted-foreground">—</td>
-                    <td className="px-5 py-3 text-emerald-600 dark:text-emerald-400 font-semibold">Included</td>
-                    <td className="px-5 py-3 text-emerald-600 dark:text-emerald-400 font-semibold">Included</td>
-                  </tr>
-                  <tr>
-                    <td className="px-5 py-3 font-medium">RBAC Roles, Audit Log & Weekly Reports</td>
-                    <td className="px-5 py-3 text-muted-foreground">—</td>
-                    <td className="px-5 py-3 text-muted-foreground">Basic</td>
-                    <td className="px-5 py-3 text-emerald-600 dark:text-emerald-400 font-semibold">Full Enterprise</td>
-                  </tr>
+                  {PLAN_LIMIT_ROWS.map((row) => (
+                    <tr key={row.label}>
+                      <td className="px-5 py-3 font-medium">{row.label}</td>
+                      {row.values.map((v, i) => (
+                        <td key={i} className="px-5 py-3 font-semibold">
+                          {v}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
                 </tbody>
               </table>
             </div>

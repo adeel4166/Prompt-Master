@@ -3,6 +3,7 @@ import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { saveGitHubInstallation } from "@/lib/server/github";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const installSchema = z.object({
   org: z.string().min(1).max(120),
@@ -22,7 +23,12 @@ const installSchema = z.object({
 });
 
 export async function GET() {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const tenant = withWorkspaceScope(session.workspaceId);
   const active = await tenant.githubInstallations.getActive();
   return NextResponse.json({
@@ -120,12 +126,17 @@ export async function POST(request: Request) {
       },
     });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }
 
 export async function DELETE() {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const tenant = withWorkspaceScope(session.workspaceId);
   await tenant.githubInstallations.disconnectAll();
   await tenant.auditLogs.insert({

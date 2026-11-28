@@ -26,14 +26,36 @@ export function assertNotProtectedBranch(branchName: string): void {
   }
 }
 
-function isLiveGitHubToken(token: string): boolean {
+/**
+ * Basic format check only — real validity is decided by the GitHub API (401/403 is surfaced as an error).
+ * Accepts the documented GitHub token prefixes; never special-cases "dev"/"seeded" tokens as working.
+ */
+export function isLiveGitHubToken(token: string): boolean {
   const t = token.trim();
-  return (
-    t.length >= 20 &&
-    !t.startsWith("ghs_dev_") &&
-    !t.startsWith("seeded-") &&
-    (t.startsWith("ghs_") || t.startsWith("ghp_") || t.startsWith("github_pat_"))
-  );
+  return t.length >= 20 && !/\s/.test(t) && /^(ghs_|ghp_|gho_|ghu_|github_pat_)/.test(t);
+}
+
+/** Removes a specific token (and any GitHub-token-shaped strings) from text before it is logged or stored. */
+export function redactGitHubToken(text: string, token?: string | null): string {
+  let out = text;
+  if (token) {
+    out = out.split(token).join("[REDACTED_TOKEN]");
+    const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
+    out = out.split(basic).join("[REDACTED_TOKEN]");
+  }
+  return out
+    .replace(/\b(ghs|ghp|gho|ghu)_[A-Za-z0-9]{16,}\b/g, "[REDACTED_TOKEN]")
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[REDACTED_TOKEN]")
+    .replace(/x-access-token:[^@\s]+@/g, "x-access-token:[REDACTED_TOKEN]@");
+}
+
+export class GitHubApiError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "GitHubApiError";
+    this.status = status;
+  }
 }
 
 async function githubFetch<T>(
@@ -48,14 +70,56 @@ async function githubFetch<T>(
       Authorization: `Bearer ${token}`,
       "X-GitHub-Api-Version": "2022-11-28",
       "Content-Type": "application/json",
+      "User-Agent": "PromptMaster-ControlPlane",
       ...(init.headers ?? {}),
     },
   });
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(`GitHub API ${res.status} on ${path}: ${text.slice(0, 240)}`);
+    throw new GitHubApiError(
+      res.status,
+      `GitHub API ${res.status} on ${init.method ?? "GET"} ${path}: ${redactGitHubToken(text, token).slice(0, 300)}`
+    );
   }
+  if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
+}
+
+type GitHubRepoApi = {
+  id: number;
+  full_name: string;
+  default_branch?: string;
+  private?: boolean;
+};
+
+function mapRepos(list: GitHubRepoApi[]): ConnectedRepoJson[] {
+  return list.map((r) => ({
+    id: String(r.id),
+    fullName: r.full_name,
+    defaultBranch: r.default_branch ?? "main",
+    private: Boolean(r.private),
+  }));
+}
+
+/**
+ * Lists repositories the token can access: GitHub App installation tokens use
+ * `/installation/repositories`; user/PAT tokens fall back to `/user/repos`. Throws on failure.
+ */
+async function listAccessibleRepos(token: string): Promise<ConnectedRepoJson[]> {
+  try {
+    const data = await githubFetch<{ repositories?: GitHubRepoApi[] }>(
+      token,
+      "/installation/repositories?per_page=100"
+    );
+    return mapRepos(data.repositories ?? []);
+  } catch (err) {
+    if (!(err instanceof GitHubApiError) || ![401, 403, 404].includes(err.status)) throw err;
+    const list = await githubFetch<GitHubRepoApi[]>(
+      token,
+      "/user/repos?per_page=100&affiliation=owner,collaborator,organization_member"
+    );
+    return mapRepos(list);
+  }
 }
 
 export interface SaveGitHubInstallationInput {
@@ -79,48 +143,16 @@ export async function saveGitHubInstallation(
   const tenant = withWorkspaceScope(workspaceId);
   const encryptedToken = encryptSecret(input.installationToken, workspaceId);
 
-  let repos: ConnectedRepoJson[] = input.connectedRepos ?? [];
-  if (repos.length === 0 && isLiveGitHubToken(input.installationToken)) {
-    try {
-      const data = await githubFetch<{
-        repositories?: {
-          id: number;
-          full_name: string;
-          default_branch?: string;
-          private?: boolean;
-          permissions?: Record<string, boolean>;
-        }[];
-      }>(input.installationToken, "/installation/repositories?per_page=50");
-
-      repos = (data.repositories ?? []).map((r) => ({
-        id: String(r.id),
-        fullName: r.full_name,
-        defaultBranch: r.default_branch ?? "main",
-        private: Boolean(r.private),
-      }));
-    } catch {
-      // Fallback to empty/default repo list if token is PAT or scoped differently
-    }
+  if (!isLiveGitHubToken(input.installationToken)) {
+    throw new Error(
+      "GitHub token is missing or not in a recognised GitHub token format (ghs_/ghp_/gho_/ghu_/github_pat_). Connect GitHub with a real installation or access token."
+    );
   }
 
+  let repos: ConnectedRepoJson[] = input.connectedRepos ?? [];
   if (repos.length === 0) {
-    const existingProjects = await tenant.projects.list();
-    repos =
-      existingProjects.length > 0
-        ? existingProjects.map((p, idx) => ({
-            id: `repo-${idx + 1}`,
-            fullName: p.repoFullName,
-            defaultBranch: p.defaultBranch || "main",
-            private: true,
-          }))
-        : [
-            {
-              id: "repo-1",
-              fullName: `${input.org}/core-platform`,
-              defaultBranch: "main",
-              private: true,
-            },
-          ];
+    // Verifies the token against GitHub and records the repositories it can really access.
+    repos = await listAccessibleRepos(input.installationToken);
   }
 
   const saved = await tenant.githubInstallations.upsert({
@@ -128,9 +160,9 @@ export async function saveGitHubInstallation(
     org: input.org,
     accountType: input.accountType ?? "Organization",
     encryptedToken,
-    tokenExpiresAt: input.tokenExpiresAt ?? new Date(Date.now() + 3_600_000 * 24),
+    tokenExpiresAt: input.tokenExpiresAt ?? null,
     connectedRepos: repos,
-    permissionsJson: { contents: "write", pull_requests: "write", checks: "read" },
+    permissionsJson: null,
     status: "active",
   });
 
@@ -150,6 +182,7 @@ export async function getDecryptedInstallationToken(workspaceId: string): Promis
   org: string;
   installationId: string;
   repos: ConnectedRepoJson[];
+  tokenExpiresAt: Date | null;
 } | null> {
   const tenant = withWorkspaceScope(workspaceId);
   const inst = await tenant.githubInstallations.getActive();
@@ -160,7 +193,33 @@ export async function getDecryptedInstallationToken(workspaceId: string): Promis
     org: inst.org,
     installationId: inst.installationId,
     repos: inst.connectedRepos,
+    tokenExpiresAt: inst.tokenExpiresAt,
   };
+}
+
+/**
+ * Returns a usable GitHub token for write operations or throws a clear, user-facing error.
+ */
+export async function requireLiveGitHubToken(workspaceId: string): Promise<{
+  token: string;
+  org: string;
+  installationId: string;
+}> {
+  const creds = await getDecryptedInstallationToken(workspaceId);
+  if (!creds) {
+    throw new Error("GitHub is not connected for this workspace. Connect the GitHub App in Connectors before running tasks.");
+  }
+  if (!isLiveGitHubToken(creds.token)) {
+    throw new Error(
+      "The stored GitHub token is not a real GitHub token (unrecognised format). Reconnect GitHub in Connectors."
+    );
+  }
+  if (creds.tokenExpiresAt && creds.tokenExpiresAt.getTime() <= Date.now()) {
+    throw new Error(
+      `The stored GitHub installation token expired at ${creds.tokenExpiresAt.toISOString()}. Reconnect GitHub in Connectors to refresh it.`
+    );
+  }
+  return { token: creds.token, org: creds.org, installationId: creds.installationId };
 }
 
 export async function listWorkspaceRepos(workspaceId: string): Promise<{
@@ -168,47 +227,45 @@ export async function listWorkspaceRepos(workspaceId: string): Promise<{
   org: string | null;
   installationId: string | null;
   repos: ConnectedRepoJson[];
+  live: boolean;
+  error?: string;
 }> {
   const creds = await getDecryptedInstallationToken(workspaceId);
   if (!creds) {
-    return { connected: false, org: null, installationId: null, repos: [] };
+    return { connected: false, org: null, installationId: null, repos: [], live: false };
   }
 
-  if (isLiveGitHubToken(creds.token)) {
-    try {
-      const data = await githubFetch<{
-        repositories?: {
-          id: number;
-          full_name: string;
-          default_branch?: string;
-          private?: boolean;
-        }[];
-      }>(creds.token, "/installation/repositories?per_page=50");
-      if (data.repositories?.length) {
-        const liveRepos: ConnectedRepoJson[] = data.repositories.map((r) => ({
-          id: String(r.id),
-          fullName: r.full_name,
-          defaultBranch: r.default_branch ?? "main",
-          private: Boolean(r.private),
-        }));
-        return {
-          connected: true,
-          org: creds.org,
-          installationId: creds.installationId,
-          repos: liveRepos,
-        };
-      }
-    } catch {
-      // Return persisted repos when offline or rate-limited
-    }
+  if (!isLiveGitHubToken(creds.token)) {
+    return {
+      connected: true,
+      org: creds.org,
+      installationId: creds.installationId,
+      repos: creds.repos,
+      live: false,
+      error: "Stored GitHub token is not a recognised GitHub token; showing last saved repository list.",
+    };
   }
 
-  return {
-    connected: true,
-    org: creds.org,
-    installationId: creds.installationId,
-    repos: creds.repos,
-  };
+  try {
+    const liveRepos = await listAccessibleRepos(creds.token);
+    return {
+      connected: true,
+      org: creds.org,
+      installationId: creds.installationId,
+      repos: liveRepos,
+      live: true,
+    };
+  } catch (err) {
+    // Surface the failure explicitly; the persisted list is returned but flagged as not live.
+    return {
+      connected: true,
+      org: creds.org,
+      installationId: creds.installationId,
+      repos: creds.repos,
+      live: false,
+      error: `Could not refresh repositories from GitHub: ${(err as Error).message}`,
+    };
+  }
 }
 
 export interface OpenPrForTaskInput {
@@ -226,58 +283,85 @@ export interface OpenPrForTaskInput {
   evidenceIds: string[];
   diffSummary: string;
   actor: string;
+  /** Human-readable, factual summary of what the QA gate actually ran (shown on the approval card). */
+  qualitySummary?: string;
+  /** Real model spend for the run that produced this PR, if known. */
+  costUsd?: number;
 }
 
 export interface OpenPrForTaskResult {
   prNumber: number;
   prUrl: string;
   approvalId: string;
+  /** Always true — a PR is only reported after GitHub confirms it exists. */
   liveGitHubPr: boolean;
+  reusedExistingPr: boolean;
 }
 
 /**
- * Opens a Pull Request on a non-protected branch (`agent/<task-id>`) and ALWAYS creates
- * a Yellow/Red approval card in `approval_requests`. Never pushes or merges directly to main/master.
+ * Opens a real GitHub Pull Request from a non-protected branch (`agent/<task-id>`) and, only once
+ * GitHub has confirmed the PR exists, creates a Yellow/Red approval card in `approval_requests`.
+ * Throws a clear error if GitHub is not connected or the PR cannot be created. Never merges directly.
  */
 export async function openPullRequestAndApproval(
   input: OpenPrForTaskInput
 ): Promise<OpenPrForTaskResult> {
   assertNotProtectedBranch(input.headBranch);
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(input.repoFullName)) {
+    throw new Error(`Invalid repository name "${input.repoFullName}" (expected owner/repo).`);
+  }
 
   const tenant = withWorkspaceScope(input.workspaceId);
-  const creds = await getDecryptedInstallationToken(input.workspaceId);
+  const { token } = await requireLiveGitHubToken(input.workspaceId);
+  const baseBranch = input.baseBranch || "main";
+  const owner = input.repoFullName.split("/")[0];
 
-  let prNumber = 200 + Math.floor(Math.random() * 700);
-  let prUrl = `https://github.com/${input.repoFullName}/pull/${prNumber}`;
-  let liveGitHubPr = false;
-
-  if (creds && isLiveGitHubToken(creds.token)) {
-    try {
-      const pr = await githubFetch<{ number: number; html_url: string }>(
-        creds.token,
-        `/repos/${input.repoFullName}/pulls`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            title: input.title,
-            head: input.headBranch,
-            base: input.baseBranch || "main",
-            body: input.body,
-            draft: false,
-          }),
-        }
+  let prNumber: number;
+  let prUrl: string;
+  let reusedExistingPr = false;
+  try {
+    const pr = await githubFetch<{ number: number; html_url: string }>(
+      token,
+      `/repos/${input.repoFullName}/pulls`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          title: input.title,
+          head: input.headBranch,
+          base: baseBranch,
+          body: input.body,
+          draft: false,
+        }),
+      }
+    );
+    prNumber = pr.number;
+    prUrl = pr.html_url;
+  } catch (err) {
+    // A PR for this branch may already exist (e.g. a re-run of the same task) — reuse it.
+    if (err instanceof GitHubApiError && err.status === 422 && /already exists/i.test(err.message)) {
+      const existing = await githubFetch<{ number: number; html_url: string }[]>(
+        token,
+        `/repos/${input.repoFullName}/pulls?state=open&head=${encodeURIComponent(`${owner}:${input.headBranch}`)}`
       );
-      prNumber = pr.number;
-      prUrl = pr.html_url;
-      liveGitHubPr = true;
-    } catch {
-      // Graceful fallback when running against a dev/sandbox repo without remote push access
-      liveGitHubPr = false;
+      if (!existing[0]) {
+        throw new Error(`GitHub reported an existing PR for ${input.headBranch} but it could not be found: ${err.message}`);
+      }
+      prNumber = existing[0].number;
+      prUrl = existing[0].html_url;
+      reusedExistingPr = true;
+      await githubFetch(token, `/repos/${input.repoFullName}/pulls/${prNumber}`, {
+        method: "PATCH",
+        body: JSON.stringify({ title: input.title, body: input.body }),
+      }).catch(() => {});
+    } else {
+      throw new Error(
+        `Failed to open GitHub pull request ${input.headBranch} -> ${baseBranch} on ${input.repoFullName}: ${(err as Error).message}`
+      );
     }
   }
 
   const approvalRisk: ApprovalRisk = input.risk === "green" ? "yellow" : input.risk;
-  const approvalId = `APR-${crypto.randomInt(200, 9999)}`;
+  const approvalId = `APR-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
 
   await tenant.approvals.create({
     id: approvalId,
@@ -287,14 +371,14 @@ export async function openPullRequestAndApproval(
     risk: approvalRisk,
     status: "pending",
     payload: {
-      what: `Merge feature branch ${input.headBranch} into ${input.baseBranch} on ${input.repoFullName}.`,
+      what: `Merge feature branch ${input.headBranch} into ${baseBranch} on ${input.repoFullName}.`,
       why: input.diffSummary,
-      benefit: "All automated QA quality gates (lint, typecheck, tests) and Reviewer evidence checks passed.",
+      benefit: input.qualitySummary ?? "No automated QA summary was provided for this PR — review the diff on GitHub.",
       riskDetail:
         approvalRisk === "red"
           ? "High-impact change touching sensitive paths (auth, billing, security, or schema). Requires owner 2FA verification before GitHub merge."
-          : "Standard scoped feature PR with passing quality gates. Requires owner review before merge.",
-      cost: "$0.00 infra",
+          : "Scoped feature PR. Requires owner review before merge.",
+      cost: typeof input.costUsd === "number" ? `$${input.costUsd.toFixed(4)} model usage` : "Not tracked",
     },
     source: {
       system: "GitHub PR",
@@ -328,7 +412,7 @@ export async function openPullRequestAndApproval(
       branch: input.headBranch,
       approvalId,
       risk: approvalRisk,
-      liveGitHubPr,
+      reusedExistingPr,
       evidenceCount: input.evidenceIds.length,
     },
   });
@@ -338,18 +422,19 @@ export async function openPullRequestAndApproval(
     approvalId,
     title: `Merge PR #${prNumber}: ${input.title}`,
     risk: approvalRisk,
-    what: `Merge feature branch ${input.headBranch} into ${input.baseBranch} on ${input.repoFullName}.`,
+    what: `Merge feature branch ${input.headBranch} into ${baseBranch} on ${input.repoFullName}.`,
     why: input.diffSummary,
     prUrl,
     evidenceCount: input.evidenceIds.length,
   }).catch(() => {});
 
-  return { prNumber, prUrl, approvalId, liveGitHubPr };
+  return { prNumber, prUrl, approvalId, liveGitHubPr: true, reusedExistingPr };
 }
 
 /**
  * Merges an already owner-approved Pull Request via GitHub REST API (squash merge).
  * Called ONLY from `POST /api/approvals/[id]` after verifying session + 2FA on Red items.
+ * Throws if GitHub is not connected or refuses the merge — never reports a fabricated merge/sha.
  */
 export async function mergeApprovedPullRequest(input: {
   workspaceId: string;
@@ -358,37 +443,44 @@ export async function mergeApprovedPullRequest(input: {
   commitTitle: string;
   actor: string;
 }): Promise<{ merged: boolean; sha: string; liveGitHubMerge: boolean }> {
-  const creds = await getDecryptedInstallationToken(input.workspaceId);
-  let sha = crypto.randomBytes(10).toString("hex");
-  let liveGitHubMerge = false;
+  const { token } = await requireLiveGitHubToken(input.workspaceId);
+  const tenant = withWorkspaceScope(input.workspaceId);
 
-  if (creds && isLiveGitHubToken(creds.token)) {
-    try {
-      const res = await githubFetch<{ merged: boolean; sha: string }>(
-        creds.token,
-        `/repos/${input.repoFullName}/pulls/${input.prNumber}/merge`,
-        {
-          method: "PUT",
-          body: JSON.stringify({
-            commit_title: input.commitTitle,
-            merge_method: "squash",
-          }),
-        }
-      );
-      sha = res.sha || sha;
-      liveGitHubMerge = Boolean(res.merged);
-    } catch {
-      liveGitHubMerge = false;
-    }
+  let res: { merged: boolean; sha: string; message?: string };
+  try {
+    res = await githubFetch<{ merged: boolean; sha: string; message?: string }>(
+      token,
+      `/repos/${input.repoFullName}/pulls/${input.prNumber}/merge`,
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          commit_title: input.commitTitle,
+          merge_method: "squash",
+        }),
+      }
+    );
+  } catch (err) {
+    await tenant.auditLogs
+      .insert({
+        actor: input.actor,
+        action: "GITHUB_PR_MERGE_FAILED",
+        target: `${input.repoFullName}#${input.prNumber}`,
+        metadata: { error: (err as Error).message.slice(0, 400) },
+      })
+      .catch(() => {});
+    throw new Error(`GitHub refused to merge ${input.repoFullName}#${input.prNumber}: ${(err as Error).message}`);
   }
 
-  const tenant = withWorkspaceScope(input.workspaceId);
+  if (!res.merged) {
+    throw new Error(`GitHub did not merge ${input.repoFullName}#${input.prNumber}: ${res.message ?? "unknown reason"}`);
+  }
+
   await tenant.auditLogs.insert({
     actor: input.actor,
     action: "GITHUB_PR_MERGED",
     target: `${input.repoFullName}#${input.prNumber}`,
-    metadata: { sha, liveGitHubMerge },
+    metadata: { sha: res.sha },
   });
 
-  return { merged: true, sha, liveGitHubMerge };
+  return { merged: true, sha: res.sha, liveGitHubMerge: true };
 }

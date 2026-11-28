@@ -3,7 +3,8 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
-import { ONBOARDING_TEMPLATES } from "@/lib/mock-data";
+import { ONBOARDING_TEMPLATES } from "@/lib/blueprints";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const customAgentSchema = z.object({
   name: z.string().min(1).max(120),
@@ -87,9 +88,9 @@ export async function POST(request: Request) {
             model: ag.model,
             credentialSource: ag.credentialSource,
             level: "Senior",
-            status: "working",
+            status: "idle",
             dailyTokenLimit: 500_000,
-            score: 90,
+            score: null,
             promptConfig5Layer,
             memory: [],
           });
@@ -99,7 +100,7 @@ export async function POST(request: Request) {
             agentId,
             version: "v1.0.0",
             summary: "Initial custom onboarding 5-layer brief",
-            score: 90,
+            score: null,
             snapshotJson: { model: ag.model, promptConfig5Layer },
             active: true,
           });
@@ -150,9 +151,9 @@ export async function POST(request: Request) {
             model: "claude-sonnet-4-6",
             credentialSource: "auto",
             level: "Lead",
-            status: "working",
+            status: "idle",
             dailyTokenLimit: 500_000,
-            score: 92,
+            score: null,
             promptConfig5Layer,
             memory: [],
           });
@@ -161,7 +162,7 @@ export async function POST(request: Request) {
             agentId,
             version: "v1.0.0",
             summary: "Initial template 5-layer brief",
-            score: 92,
+            score: null,
             snapshotJson: { model: "claude-sonnet-4-6", promptConfig5Layer },
             active: true,
           });
@@ -193,6 +194,6 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ ok: true, workspace: updatedWs });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

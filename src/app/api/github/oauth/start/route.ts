@@ -2,6 +2,7 @@ import crypto from "crypto";
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 import { requireSession } from "@/lib/server/auth";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const OAUTH_STATE_COOKIE = "pm_gh_oauth_state";
 
@@ -12,7 +13,12 @@ function signState(payload: string): string {
 }
 
 export async function GET(request: Request) {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const url = new URL(request.url);
   const target = url.searchParams.get("redirect") === "onboarding" ? "onboarding" : "connectors";
   const nonce = crypto.randomBytes(12).toString("hex");

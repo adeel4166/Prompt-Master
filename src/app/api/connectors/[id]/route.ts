@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
-import { encryptSecret } from "@/lib/server/crypto";
+import { decryptSecret, encryptSecret } from "@/lib/server/crypto";
 import { maskConnectorConfig, testConnectorConnection } from "@/lib/server/connectors";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const patchSchema = z.object({
   name: z.string().min(1).max(120).optional(),
@@ -51,6 +52,22 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       nextEncrypted = encryptSecret(raw, session.workspaceId);
       nextMasked = maskConnectorConfig(existing.slug, raw);
       nextStatus = "connected";
+    } else if (parsed.data.retest || parsed.data.status === "connected") {
+      // Never flip a connector to "connected" without a live verification of the stored credential.
+      if (!existing.encryptedConfig) {
+        return NextResponse.json({ error: "No stored credential to verify. Provide configSecret." }, { status: 400 });
+      }
+      let raw: string;
+      try {
+        raw = decryptSecret(existing.encryptedConfig, session.workspaceId);
+      } catch {
+        return NextResponse.json({ error: "Stored connector credential could not be decrypted. Re-enter it." }, { status: 400 });
+      }
+      const testRes = await testConnectorConnection(existing.slug, raw);
+      if (!testRes.ok && parsed.data.status === "connected") {
+        return NextResponse.json({ error: testRes.detail }, { status: 400 });
+      }
+      nextStatus = testRes.ok ? "connected" : "error";
     }
 
     const nextScopeMatrix = parsed.data.scopeMatrix
@@ -110,7 +127,7 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
       },
     });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }
 
@@ -135,6 +152,6 @@ export async function DELETE(_request: Request, context: { params: Promise<{ id:
 
     return NextResponse.json({ ok: true, id });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

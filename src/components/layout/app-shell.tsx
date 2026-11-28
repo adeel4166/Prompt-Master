@@ -39,7 +39,7 @@ import {
 import { useWorkspaceStore } from "@/lib/store";
 import { PRODUCT_SHORT_NAME } from "@/lib/config";
 import { copy } from "@/lib/i18n";
-import { cn, formatCurrency } from "@/lib/utils";
+import { cn, formatCurrency, pct } from "@/lib/utils";
 import { Button, Badge, Progress } from "@/components/ui/primitives";
 import { Dialog } from "@/components/ui/dialog";
 import { CommandSearch } from "./command-search";
@@ -62,6 +62,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const setSearchOpen = useWorkspaceStore((s) => s.setSearchOpen);
   const setEmergencyPause = useWorkspaceStore((s) => s.setEmergencyPause);
   const hydrateFromServer = useWorkspaceStore((s) => s.hydrateFromServer);
+  const hydratedFromServer = useWorkspaceStore((s) => s.hydratedFromServer);
+  const hydrationStatus = useWorkspaceStore((s) => s.hydrationStatus);
+  const hydrationError = useWorkspaceStore((s) => s.hydrationError);
 
   useEffect(() => {
     void hydrateFromServer();
@@ -85,7 +88,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pendingApprovals = approvals.filter((a) => a.status === "pending").length;
   const openQuestions = questions.filter((q) => q.status === "open").length;
   const openAlerts = alerts.filter((a) => !a.resolved).length;
-  const budgetPct = Math.round((company.monthToDateUsd / company.monthlyBudgetUsd) * 100);
+  const budgetPct = pct(company.monthToDateUsd, company.monthlyBudgetUsd);
   const budgetRemaining = Math.max(0, company.monthlyBudgetUsd - company.monthToDateUsd);
 
   const navItems = [
@@ -486,7 +489,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               {company.storageUsedGb}/{company.storageQuotaGb} GB
             </span>
           </div>
-          <Progress value={(company.storageUsedGb / company.storageQuotaGb) * 100} className="mt-1.5 h-1.5" />
+          <Progress value={pct(company.storageUsedGb, company.storageQuotaGb)} className="mt-1.5 h-1.5" />
         </div>
       </div>
     </div>
@@ -650,23 +653,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 className="flex items-center gap-2 rounded-full border border-border bg-muted/50 p-1 pr-2.5 text-xs font-medium hover:bg-accent"
               >
                 <span className="flex h-7 w-7 items-center justify-center rounded-full bg-primary text-[11px] font-bold text-primary-foreground">
-                  {(currentUser?.name || "Alex Morgan")
+                  {(currentUser?.name || "")
                     .split(" ")
+                    .filter(Boolean)
                     .map((p) => p[0])
                     .join("")
                     .slice(0, 2)
-                    .toUpperCase()}
+                    .toUpperCase() || "—"}
                 </span>
-                <span className="hidden sm:inline">{(currentUser?.name || "Alex").split(" ")[0]}</span>
+                <span className="hidden sm:inline">{currentUser?.name ? currentUser.name.split(" ")[0] : ""}</span>
               </button>
               {userMenuOpen && (
                 <>
                   <div className="fixed inset-0 z-30" onClick={() => setUserMenuOpen(false)} />
                   <div className="absolute right-0 z-40 mt-2 w-56 rounded-xl border border-border bg-card p-1.5 shadow-xl animate-fade-in">
                     <div className="border-b border-border px-3 py-2">
-                      <p className="text-xs font-semibold">{currentUser?.name || "Alex Morgan"}</p>
+                      <p className="text-xs font-semibold">{currentUser?.name || "—"}</p>
                       <p className="text-[11px] text-muted-foreground">
-                        {currentUser?.email || "alex@novacraft.ai"} · {currentUser?.role || "Owner"}
+                        {currentUser ? `${currentUser.email} · ${currentUser.role}` : "Loading account..."}
                       </p>
                     </div>
                     <Link
@@ -705,7 +709,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </header>
 
         {/* Page Container */}
-        <main className="flex-1 p-4 pb-24 sm:p-6 sm:pb-24 lg:p-8 lg:pb-24 max-w-[1600px] w-full mx-auto">{children}</main>
+        <main className="flex-1 p-4 pb-24 sm:p-6 sm:pb-24 lg:p-8 lg:pb-24 max-w-[1600px] w-full mx-auto">
+          {hydratedFromServer ? (
+            children
+          ) : hydrationStatus === "error" ? (
+            <div className="mx-auto mt-16 max-w-md rounded-2xl border border-rose-500/30 bg-rose-500/5 p-6 text-center">
+              <p className="text-sm font-semibold">Could not load your workspace</p>
+              <p className="mt-1 text-xs text-muted-foreground">{hydrationError || "The server did not respond."}</p>
+              <Button className="mt-4" size="sm" onClick={() => void hydrateFromServer()}>
+                Retry
+              </Button>
+            </div>
+          ) : (
+            <div className="flex flex-col items-center justify-center gap-3 py-24 text-sm text-muted-foreground" role="status" aria-live="polite">
+              <span className="h-6 w-6 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+              Loading workspace...
+            </div>
+          )}
+        </main>
       </div>
 
       {/* Emergency Off Confirmation Dialog */}
@@ -719,9 +740,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs text-rose-700 dark:text-rose-300">
             <p className="font-semibold">What happens when you activate Emergency Off:</p>
             <ul className="mt-1.5 list-disc pl-4 space-y-1">
-              <li>All 4 departments and 14 AI agents transition immediately to STOPPED.</li>
+              <li>
+                All {departments.length} department{departments.length === 1 ? "" : "s"} and {agents.length} AI agent
+                {agents.length === 1 ? "" : "s"} transition immediately to STOPPED.
+              </li>
               <li>Open pull requests remain untouched; no merges or deploys can occur.</li>
-              <li>An audit log entry and Discord #ceo-briefings alert are recorded.</li>
+              <li>An audit log entry is recorded for this action.</li>
             </ul>
           </div>
           <div className="flex justify-end gap-2">
@@ -731,7 +755,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <Button
               variant="destructive"
               onClick={() => {
-                setEmergencyPause(true);
+                void setEmergencyPause(true);
                 setEmergencyDialogOpen(false);
               }}
             >

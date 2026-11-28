@@ -22,7 +22,7 @@ import {
 } from "lucide-react";
 import { useWorkspaceStore } from "@/lib/store";
 import { PRODUCT_NAME, PRODUCT_SHORT_NAME } from "@/lib/config";
-import { ONBOARDING_TEMPLATES } from "@/lib/mock-data";
+import { ONBOARDING_TEMPLATES } from "@/lib/blueprints";
 import { Badge, Button, Card, CardContent, Input, Progress } from "@/components/ui/primitives";
 
 type TemplateKey = "Web Agency" | "App Studio" | "Startup";
@@ -46,7 +46,7 @@ interface RealProviderState {
 
 export default function OnboardingWizardPage() {
   const router = useRouter();
-  const hydrateFromServer = useWorkspaceStore((s) => s.hydrateFromServer);
+  const refreshWorkspaceLive = useWorkspaceStore((s) => s.refreshWorkspaceLive);
   const pushToast = useWorkspaceStore((s) => s.pushToast);
 
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
@@ -368,7 +368,7 @@ export default function OnboardingWizardPage() {
         const data = await res.json().catch(() => ({}));
         throw new Error(data.error || "Failed to complete onboarding");
       }
-      await hydrateFromServer();
+      await refreshWorkspaceLive();
       router.push("/app/office");
     } catch (err) {
       pushToast({ title: "Onboarding Error", description: (err as Error).message, variant: "destructive" });
@@ -851,6 +851,10 @@ export default function OnboardingWizardPage() {
                         >
                           <p className="text-xs font-bold">{key}</p>
                           <p className="mt-1 text-[11px] text-muted-foreground">{t.tagline}</p>
+                          <p className="mt-2 text-[10px] text-muted-foreground">
+                            Creates {t.departments.length} departments with one lead agent each:{" "}
+                            {t.departments.map((d) => d.name).join(", ")}
+                          </p>
                         </button>
                       );
                     })}

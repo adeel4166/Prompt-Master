@@ -1,9 +1,15 @@
 import { NextResponse } from "next/server";
 import { requireSession } from "@/lib/server/auth";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 export async function GET() {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const tenant = withWorkspaceScope(session.workspaceId);
   const [ws, runs, activeCount] = await Promise.all([
     tenant.workspace.get(),
@@ -13,9 +19,10 @@ export async function GET() {
 
   return NextResponse.json({
     activeSandboxes: activeCount,
-    maxSandboxes: ws?.plan === "Team" ? 12 : ws?.plan === "Pro" ? 6 : 2,
-    storageUsedGb: ws?.storageUsedGb ?? 0,
-    storageQuotaGb: ws?.storageQuotaGb ?? 100,
+    // The sandbox runner enforces no concurrent-sandbox cap, so none is reported.
+    maxSandboxes: null,
+    storageUsedGb: ws?.storageUsedGb ?? null,
+    storageQuotaGb: ws?.storageQuotaGb ?? null,
     runs: runs.map((r) => ({
       id: r.id,
       taskId: r.taskId,

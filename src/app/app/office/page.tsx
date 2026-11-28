@@ -31,7 +31,7 @@ import {
 } from "@/components/ui/primitives";
 import { HealthBadge, StatusDot } from "@/components/ui/status-ui";
 import { OfficeFloorPlan } from "@/components/office/floor-plan";
-import { formatCurrency, formatRelativeTime, formatTokens } from "@/lib/utils";
+import { formatCurrency, formatRelativeTime, formatTokens, pct } from "@/lib/utils";
 
 export default function OfficeHomePage() {
   const company = useWorkspaceStore((s) => s.company);
@@ -62,8 +62,11 @@ export default function OfficeHomePage() {
   const pendingTraining = training.filter((t) => t.status === "pending").length;
   const activeAlerts = alerts.filter((a) => !a.resolved);
 
-  const todayTokenPct = Math.round((company.todayTokens / company.todayTokenLimit) * 100);
-  const todayCost = agents.reduce((sum, a) => sum + a.costTodayUsd, 0);
+  const todayTokenPct = pct(company.todayTokens, company.todayTokenLimit);
+  // Per-agent cost is null when the usage log window doesn't cover today — show "—" rather than $0.
+  const reportedCosts = agents.map((a) => a.costTodayUsd).filter((c): c is number => c !== null);
+  const todayCost = agents.length > 0 && reportedCosts.length === agents.length ? reportedCosts.reduce((s, c) => s + c, 0) : agents.length === 0 ? 0 : null;
+  const emptyLine = (text: string) => <p className="py-4 text-center text-xs text-muted-foreground">{text}</p>;
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -181,6 +184,7 @@ export default function OfficeHomePage() {
                 <Badge variant="secondary">{departments.length} rooms</Badge>
               </CardHeader>
               <CardContent className="space-y-2">
+                {departments.length === 0 && emptyLine("No departments yet — create one to open a room.")}
                 {departments.map((d) => (
                   <div key={d.id} className="flex items-center justify-between rounded-lg bg-muted/40 px-2.5 py-1.5 text-xs">
                     <span className="font-medium">{d.name}</span>
@@ -234,6 +238,7 @@ export default function OfficeHomePage() {
                 <Badge variant="secondary">{projects.length} repos</Badge>
               </CardHeader>
               <CardContent className="space-y-2.5">
+                {projects.length === 0 && emptyLine("No projects yet.")}
                 {projects.map((p) => (
                   <div key={p.id} className="space-y-1">
                     <div className="flex items-center justify-between text-xs">
@@ -242,7 +247,11 @@ export default function OfficeHomePage() {
                         {p.status}
                       </Badge>
                     </div>
-                    <Progress value={p.progress} className="h-1.5" />
+                    {p.progress === null ? (
+                      <p className="text-[11px] text-muted-foreground">No tasks yet</p>
+                    ) : (
+                      <Progress value={p.progress} className="h-1.5" />
+                    )}
                   </div>
                 ))}
               </CardContent>
@@ -316,7 +325,7 @@ export default function OfficeHomePage() {
                   <span className="text-emerald-600 dark:text-emerald-400 font-semibold">{healthyAgentsCount} meeting brief KPIs</span>
                   <span className="text-amber-600 dark:text-amber-400 font-semibold">{needsTrainingCount} flagged</span>
                 </div>
-                <Progress value={(healthyAgentsCount / agents.length) * 100} barClassName="bg-emerald-500" />
+                <Progress value={pct(healthyAgentsCount, agents.length)} barClassName="bg-emerald-500" />
                 <p className="text-[11px] text-muted-foreground">
                   HR Evaluator continuously grades every agent against its brief & recommends prompt rules.
                 </p>
@@ -357,6 +366,7 @@ export default function OfficeHomePage() {
                 <Badge variant={activeAlerts.length > 0 ? "red" : "green"}>{activeAlerts.length} open</Badge>
               </CardHeader>
               <CardContent className="space-y-2">
+                {activeAlerts.length === 0 && emptyLine("No open alerts.")}
                 {activeAlerts.slice(0, 3).map((al) => (
                   <div key={al.id} className="flex items-start gap-2 rounded-lg bg-muted/40 px-2.5 py-1.5 text-xs">
                     <span
@@ -383,6 +393,7 @@ export default function OfficeHomePage() {
                 </Badge>
               </CardHeader>
               <CardContent className="space-y-2">
+                {connectors.length === 0 && emptyLine("No connectors configured yet.")}
                 {connectors.slice(0, 4).map((c) => (
                   <div key={c.id} className="flex items-center justify-between text-xs">
                     <span className="font-medium">{c.name}</span>
@@ -402,7 +413,7 @@ export default function OfficeHomePage() {
                 <CardTitle className="flex items-center gap-2">
                   <HardDrive className="h-4 w-4 text-teal-500" /> Sandbox Status
                 </CardTitle>
-                <Badge variant="green">{company.activeSandboxes}/{company.maxSandboxes} running</Badge>
+                <Badge variant={company.activeSandboxes > 0 ? "green" : "secondary"}>{company.activeSandboxes}/{company.maxSandboxes} running</Badge>
               </CardHeader>
               <CardContent className="space-y-3">
                 <div className="flex justify-between text-xs">
@@ -411,7 +422,7 @@ export default function OfficeHomePage() {
                     {company.storageUsedGb} GB / {company.storageQuotaGb} GB
                   </span>
                 </div>
-                <Progress value={(company.storageUsedGb / company.storageQuotaGb) * 100} />
+                <Progress value={pct(company.storageUsedGb, company.storageQuotaGb)} />
                 {sandboxRuns[0] ? (
                   <div className="flex items-center justify-between rounded-lg bg-muted/40 px-2.5 py-1.5 text-[11px]">
                     <span className="truncate font-mono">{sandboxRuns[0].branchName || sandboxRuns[0].taskId}</span>
@@ -420,9 +431,7 @@ export default function OfficeHomePage() {
                     </Badge>
                   </div>
                 ) : (
-                  <p className="text-[11px] text-muted-foreground">
-                    Tenant-isolated containers with outbound network firewall active.
-                  </p>
+                  <p className="text-[11px] text-muted-foreground">No sandbox runs yet.</p>
                 )}
               </CardContent>
             </Card>
@@ -438,6 +447,7 @@ export default function OfficeHomePage() {
                 <span className="text-xs font-medium text-primary group-hover:underline">View full timeline →</span>
               </CardHeader>
               <CardContent className="space-y-2">
+                {activity.length === 0 && emptyLine("No activity recorded yet.")}
                 {activity.slice(0, 5).map((item) => (
                   <div key={item.id} className="flex items-center justify-between gap-3 rounded-lg bg-muted/40 px-3 py-2 text-xs">
                     <p className="truncate">

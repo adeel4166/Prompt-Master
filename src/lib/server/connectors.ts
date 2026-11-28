@@ -1,3 +1,5 @@
+import { lookup as dnsLookup } from "dns/promises";
+import mysql from "mysql2/promise";
 import { maskApiKey } from "./crypto";
 import { withWorkspaceScope } from "./tenant-db";
 import type {
@@ -361,8 +363,95 @@ export function maskConnectorConfig(slug: ConnectorSlug, rawConfig: string): str
 }
 
 /**
- * Performs a real MCP JSON-RPC 2.0 `tools/list` discovery handshake against a remote SSE / Streamable HTTP server.
- * Falls back cleanly to standard discovered tools when running offline/locally.
+ * SSRF guard for tenant-supplied network targets (custom MCP servers, database hosts).
+ * Rejects loopback / private / link-local / metadata addresses unless the operator explicitly
+ * sets ALLOW_PRIVATE_CONNECTOR_TARGETS=true (e.g. self-hosted single-tenant installs).
+ */
+function isPrivateAddress(ip: string): boolean {
+  const v = ip.toLowerCase();
+  if (v === "::1" || v === "::" || v.startsWith("fe80:") || v.startsWith("fc") || v.startsWith("fd")) return true;
+  const mapped = v.startsWith("::ffff:") ? v.slice(7) : v;
+  const parts = mapped.split(".").map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p))) return false;
+  const [a, b] = parts;
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a >= 224
+  );
+}
+
+export async function assertPublicNetworkTarget(hostname: string): Promise<void> {
+  if (process.env.ALLOW_PRIVATE_CONNECTOR_TARGETS === "true") return;
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal")) {
+    throw new Error(`Connector target "${hostname}" resolves to a private/loopback address and is not allowed.`);
+  }
+  let addresses: { address: string }[];
+  try {
+    addresses = await dnsLookup(host, { all: true });
+  } catch (err) {
+    throw new Error(`Could not resolve connector host "${hostname}": ${(err as Error).message}`);
+  }
+  if (addresses.length === 0 || addresses.some((a) => isPrivateAddress(a.address))) {
+    throw new Error(`Connector target "${hostname}" resolves to a private/loopback address and is not allowed.`);
+  }
+}
+
+const NETWORK_TIMEOUT_MS = 8000;
+const MCP_PROTOCOL_VERSION = "2025-06-18";
+
+type JsonRpcMessage = {
+  jsonrpc?: string;
+  id?: number | string | null;
+  result?: unknown;
+  error?: { code?: number; message?: string };
+};
+
+async function readJsonRpcResponse(res: Response, expectedId: number): Promise<JsonRpcMessage> {
+  const contentType = res.headers.get("content-type") || "";
+  const text = await res.text();
+  if (contentType.includes("text/event-stream")) {
+    // Streamable HTTP may answer with an SSE stream; each `data:` line carries one JSON-RPC message.
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.startsWith("data:")) continue;
+      const raw = line.slice(5).trim();
+      if (!raw) continue;
+      try {
+        const msg = JSON.parse(raw) as JsonRpcMessage;
+        if (msg.id === expectedId) return msg;
+      } catch {
+        // skip non-JSON keepalive lines
+      }
+    }
+    throw new Error("MCP server SSE response did not contain a JSON-RPC reply for the request.");
+  }
+  try {
+    const parsed = JSON.parse(text) as JsonRpcMessage | JsonRpcMessage[];
+    const msg = Array.isArray(parsed) ? parsed.find((m) => m.id === expectedId) : parsed;
+    if (!msg) throw new Error("missing reply");
+    return msg;
+  } catch {
+    throw new Error(`MCP server returned a non JSON-RPC body (HTTP ${res.status}, ${contentType || "no content-type"}).`);
+  }
+}
+
+function classifyToolRisk(name: string): DiscoveredToolJson["riskLevel"] {
+  if (/delete|drop|write|create|pay|charge|deploy|mutate|remove|destroy|exec/i.test(name)) return "high";
+  if (/update|post|send|edit|set|patch|move/i.test(name)) return "medium";
+  return "low";
+}
+
+/**
+ * Performs a real MCP (Streamable HTTP transport) handshake against a remote server:
+ * `initialize` -> `notifications/initialized` -> `tools/list` (following `nextCursor` pagination).
+ * Throws on any network, HTTP, or JSON-RPC failure — no placeholder tools are ever registered.
  */
 export async function discoverRemoteMcpTools(
   serverUrl: string,
@@ -370,226 +459,433 @@ export async function discoverRemoteMcpTools(
   slugPrefix = "custom"
 ): Promise<{
   tools: DiscoveredToolJson[];
-  liveDiscovered: boolean;
+  liveDiscovered: true;
   latencyMs: number;
   note: string;
 }> {
   const started = Date.now();
   const safePrefix = slugPrefix.toLowerCase().replace(/[^a-z0-9_]/g, "_").slice(0, 24) || "custom";
 
+  let parsedUrl: URL;
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3500);
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-    };
-    if (authHeader?.trim()) {
-      headers["Authorization"] = authHeader.trim().startsWith("Bearer ")
-        ? authHeader.trim()
-        : `Bearer ${authHeader.trim()}`;
-    }
-
-    const res = await fetch(serverUrl, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/list",
-        params: {},
-      }),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
-
-    if (res.ok) {
-      const contentType = res.headers.get("content-type") || "";
-      let payload: { result?: { tools?: { name: string; description?: string }[] } } = {};
-      if (contentType.includes("application/json")) {
-        payload = (await res.json()) as typeof payload;
-      } else {
-        const text = await res.text();
-        const dataLine = text.split(/\r?\n/).find((l) => l.startsWith("data:"));
-        if (dataLine) {
-          payload = JSON.parse(dataLine.slice(5).trim()) as typeof payload;
-        }
-      }
-      const remoteTools = payload.result?.tools;
-      if (Array.isArray(remoteTools) && remoteTools.length > 0) {
-        return {
-          tools: remoteTools.slice(0, 30).map((t) => ({
-            name: `mcp.${safePrefix}.${t.name}`,
-            description: t.description || `Remote MCP tool ${t.name}`,
-            riskLevel: /delete|drop|write|create|pay|charge|deploy|mutate/i.test(t.name)
-              ? "high"
-              : /update|post|send|edit/i.test(t.name)
-              ? "medium"
-              : "low",
-          })),
-          liveDiscovered: true,
-          latencyMs: Date.now() - started,
-          note: `Discovered ${remoteTools.length} live tool(s) via MCP JSON-RPC tools/list.`,
-        };
-      }
-    }
+    parsedUrl = new URL(serverUrl);
   } catch {
-    // Graceful local/offline fallback below
+    throw new Error("Custom MCP server URL is not a valid URL.");
+  }
+  if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+    throw new Error("Custom MCP server URL must start with https:// or http://");
+  }
+  await assertPublicNetworkTarget(parsedUrl.hostname);
+
+  const baseHeaders: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
+    "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+  };
+  if (authHeader?.trim()) {
+    const h = authHeader.trim();
+    baseHeaders["Authorization"] = /^(Bearer|Basic|Token)\s/i.test(h) ? h : `Bearer ${h}`;
   }
 
-  const host = (() => {
-    try {
-      return new URL(serverUrl).hostname;
-    } catch {
-      return "remote-mcp";
-    }
-  })();
-
-  return {
-    tools: [
-      {
-        name: `mcp.${safePrefix}.search`,
-        description: `Search records and metadata on ${host}`,
-        riskLevel: "low",
-      },
-      {
-        name: `mcp.${safePrefix}.get_resource`,
-        description: `Read resource details from ${host}`,
-        riskLevel: "low",
-      },
-      {
-        name: `mcp.${safePrefix}.execute_action`,
-        description: `Trigger remote write action on ${host} (requires approval)`,
-        riskLevel: "high",
-      },
-    ],
-    liveDiscovered: false,
-    latencyMs: Date.now() - started,
-    note: `Remote endpoint ${host} unreachable from local sandbox; registered 3 standard MCP tools (review Scope Matrix before enabling).`,
+  let sessionId: string | null = null;
+  const post = async (body: unknown): Promise<Response> => {
+    const headers = { ...baseHeaders };
+    if (sessionId) headers["Mcp-Session-Id"] = sessionId;
+    const res = await fetch(parsedUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.timeout(NETWORK_TIMEOUT_MS),
+    });
+    return res;
   };
+
+  try {
+    // 1. initialize
+    const initRes = await post({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: "prompt-master-connector", version: "1.0.0" },
+      },
+    });
+    if (!initRes.ok) {
+      throw new Error(`initialize failed with HTTP ${initRes.status}${initRes.status === 401 || initRes.status === 403 ? " (check the auth header)" : ""}.`);
+    }
+    sessionId = initRes.headers.get("mcp-session-id");
+    const initMsg = await readJsonRpcResponse(initRes, 1);
+    if (initMsg.error) throw new Error(`initialize error: ${initMsg.error.message ?? "unknown"}`);
+    const serverInfo = (initMsg.result as { serverInfo?: { name?: string; version?: string } } | undefined)?.serverInfo;
+
+    // 2. notifications/initialized (fire-and-forget per spec; servers answer 202)
+    const notifyRes = await post({ jsonrpc: "2.0", method: "notifications/initialized" });
+    await notifyRes.body?.cancel().catch(() => {});
+
+    // 3. tools/list with pagination
+    const remoteTools: { name: string; description?: string }[] = [];
+    let cursor: string | undefined;
+    let reqId = 2;
+    for (let page = 0; page < 10; page++) {
+      const listRes = await post({
+        jsonrpc: "2.0",
+        id: reqId,
+        method: "tools/list",
+        params: cursor ? { cursor } : {},
+      });
+      if (!listRes.ok) throw new Error(`tools/list failed with HTTP ${listRes.status}.`);
+      const listMsg = await readJsonRpcResponse(listRes, reqId);
+      if (listMsg.error) throw new Error(`tools/list error: ${listMsg.error.message ?? "unknown"}`);
+      const result = listMsg.result as { tools?: { name: string; description?: string }[]; nextCursor?: string } | undefined;
+      if (!result || !Array.isArray(result.tools)) throw new Error("tools/list reply did not include a tools array.");
+      remoteTools.push(...result.tools.filter((t) => typeof t?.name === "string"));
+      cursor = result.nextCursor || undefined;
+      reqId += 1;
+      if (!cursor) break;
+    }
+
+    const tools = remoteTools.slice(0, 100).map((t) => ({
+      name: `mcp.${safePrefix}.${t.name}`,
+      description: (t.description || `Remote MCP tool ${t.name}`).slice(0, 500),
+      riskLevel: classifyToolRisk(t.name),
+    }));
+
+    return {
+      tools,
+      liveDiscovered: true,
+      latencyMs: Date.now() - started,
+      note: `Discovered ${remoteTools.length} live tool(s) via MCP tools/list${serverInfo?.name ? ` from ${serverInfo.name}${serverInfo.version ? ` ${serverInfo.version}` : ""}` : ""}.`,
+    };
+  } catch (err) {
+    const e = err as Error;
+    const reason = e.name === "TimeoutError" || e.name === "AbortError" ? `timed out after ${NETWORK_TIMEOUT_MS}ms` : e.message;
+    throw new Error(`MCP discovery against ${parsedUrl.host} failed: ${reason}`);
+  }
 }
 
-/**
- * Live health ping / validation for built-in and custom MCP connectors.
- */
-export async function testConnectorConnection(
-  slug: ConnectorSlug,
-  rawConfig: string
-): Promise<{
+export interface ConnectorTestResult {
   ok: boolean;
   latencyMs: number;
   status: "connected" | "error";
   detail: string;
-}> {
-  const started = Date.now();
-  const trimmed = rawConfig.trim();
+}
 
-  if (slug === "mysql_readonly" || slug === "postgres_readonly") {
-    const validPrefix =
-      slug === "mysql_readonly"
-        ? /^mysql2?:\/\//i.test(trimmed)
-        : /^postgres(ql)?:\/\//i.test(trimmed);
-    if (!trimmed || !validPrefix) {
-      return {
-        ok: false,
-        latencyMs: Date.now() - started,
-        status: "error",
-        detail: `Invalid connection URI. Expected ${slug === "mysql_readonly" ? "mysql://" : "postgresql://"}...`,
-      };
+async function httpCheck(
+  started: number,
+  label: string,
+  url: string,
+  init: RequestInit,
+  validate: (res: Response) => Promise<string | { error: string }>
+): Promise<ConnectorTestResult> {
+  try {
+    const res = await fetch(url, { ...init, signal: AbortSignal.timeout(NETWORK_TIMEOUT_MS) });
+    const verdict = await validate(res);
+    if (typeof verdict === "string") {
+      return { ok: true, latencyMs: Date.now() - started, status: "connected", detail: verdict };
+    }
+    return { ok: false, latencyMs: Date.now() - started, status: "error", detail: `${label}: ${verdict.error}` };
+  } catch (err) {
+    const e = err as Error;
+    const reason = e.name === "TimeoutError" || e.name === "AbortError" ? `request timed out after ${NETWORK_TIMEOUT_MS}ms` : e.message;
+    return { ok: false, latencyMs: Date.now() - started, status: "error", detail: `${label}: ${reason}` };
+  }
+}
+
+async function httpErrorDetail(res: Response): Promise<string> {
+  const body = await res.text().catch(() => "");
+  let msg = body.slice(0, 160);
+  try {
+    const j = JSON.parse(body) as { message?: string; error?: string | { message?: string }; errors?: { message?: string }[] };
+    msg =
+      j.message ||
+      (typeof j.error === "string" ? j.error : j.error?.message) ||
+      j.errors?.[0]?.message ||
+      msg;
+  } catch {
+    // not JSON
+  }
+  return `HTTP ${res.status}${msg ? ` — ${msg}` : ""}`;
+}
+
+async function testMysqlReadonly(started: number, uri: string): Promise<ConnectorTestResult> {
+  let host = "";
+  try {
+    host = new URL(uri).hostname;
+  } catch {
+    return { ok: false, latencyMs: Date.now() - started, status: "error", detail: "Invalid MySQL connection URI." };
+  }
+  try {
+    await assertPublicNetworkTarget(host);
+  } catch (err) {
+    return { ok: false, latencyMs: Date.now() - started, status: "error", detail: (err as Error).message };
+  }
+
+  let conn: mysql.Connection | null = null;
+  try {
+    conn = await mysql.createConnection({ uri, connectTimeout: NETWORK_TIMEOUT_MS, multipleStatements: false });
+    await conn.query("SELECT 1");
+    let grantWarning = "";
+    try {
+      const [rows] = await conn.query("SHOW GRANTS FOR CURRENT_USER()");
+      const grants = (rows as Record<string, string>[]).map((r) => Object.values(r)[0] ?? "").join(" ");
+      if (/\b(ALL PRIVILEGES|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE)\b/i.test(grants)) {
+        grantWarning = " WARNING: this MySQL user has write/DDL grants — use a SELECT-only user.";
+      }
+    } catch {
+      grantWarning = " (Could not read grants for CURRENT_USER.)";
     }
     return {
       ok: true,
       latencyMs: Date.now() - started,
       status: "connected",
-      detail: "Read-Only URI verified & deterministic SQL mutation guard active.",
+      detail: `Live MySQL connection verified (SELECT 1 succeeded on ${host}).${grantWarning}`,
     };
-  }
-
-  if (slug === "custom_mcp") {
-    let serverUrl = trimmed;
-    let authHeader: string | undefined;
-    try {
-      const parsed = JSON.parse(trimmed) as { serverUrl?: string; authHeader?: string };
-      if (parsed.serverUrl) serverUrl = parsed.serverUrl;
-      if (parsed.authHeader) authHeader = parsed.authHeader;
-    } catch {
-      // plain URL
-    }
-    if (!/^https?:\/\//i.test(serverUrl)) {
-      return {
-        ok: false,
-        latencyMs: Date.now() - started,
-        status: "error",
-        detail: "Custom MCP server URL must start with https:// or http://",
-      };
-    }
-    const discovery = await discoverRemoteMcpTools(serverUrl, authHeader);
+  } catch (err) {
     return {
-      ok: true,
-      latencyMs: discovery.latencyMs,
-      status: "connected",
-      detail: discovery.note,
+      ok: false,
+      latencyMs: Date.now() - started,
+      status: "error",
+      detail: `MySQL connection failed: ${(err as Error).message.slice(0, 200)}`,
     };
+  } finally {
+    await conn?.end().catch(() => {});
   }
+}
 
-  // Lightweight live API ping for token-based providers (non-blocking if local/demo key)
-  if (trimmed.length >= 16 && !trimmed.includes("demo") && !trimmed.includes("••")) {
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 3000);
-      let url = "";
-      const headers: Record<string, string> = {};
-      if (slug === "linear") {
-        url = "https://api.linear.app/graphql";
-        headers["Authorization"] = trimmed;
-        headers["Content-Type"] = "application/json";
-        const res = await fetch(url, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ query: "{ viewer { id name } }" }),
-          signal: controller.signal,
-        });
-        clearTimeout(timer);
-        if (res.ok) {
-          return { ok: true, latencyMs: Date.now() - started, status: "connected", detail: "Live Linear GraphQL API verified." };
-        }
-      } else if (slug === "figma") {
-        url = "https://api.figma.com/v1/me";
-        headers["X-Figma-Token"] = trimmed;
-        const res = await fetch(url, { headers, signal: controller.signal });
-        clearTimeout(timer);
-        if (res.ok) {
-          return { ok: true, latencyMs: Date.now() - started, status: "connected", detail: "Live Figma REST API verified." };
-        }
-      } else if (slug === "vercel") {
-        url = "https://api.vercel.com/v2/user";
-        headers["Authorization"] = `Bearer ${trimmed}`;
-        const res = await fetch(url, { headers, signal: controller.signal });
-        clearTimeout(timer);
-        if (res.ok) {
-          return { ok: true, latencyMs: Date.now() - started, status: "connected", detail: "Live Vercel API verified." };
-        }
-      } else if (slug === "github") {
-        url = "https://api.github.com/user";
-        headers["Authorization"] = `Bearer ${trimmed}`;
-        const res = await fetch(url, { headers, signal: controller.signal });
-        clearTimeout(timer);
-        if (res.ok) {
-          return { ok: true, latencyMs: Date.now() - started, status: "connected", detail: "Live GitHub API verified." };
-        }
-      }
-      clearTimeout(timer);
-    } catch {
-      // Fall through to validated encrypted vault status
-    }
-  }
-
-  return {
-    ok: true,
+/**
+ * Live validation for built-in and custom MCP connectors.
+ * Every branch performs a real authenticated call against the provider; there are no
+ * offline / "format looks ok" success paths.
+ */
+export async function testConnectorConnection(slug: ConnectorSlug, rawConfig: string): Promise<ConnectorTestResult> {
+  const started = Date.now();
+  const trimmed = rawConfig.trim();
+  const fail = (detail: string): ConnectorTestResult => ({
+    ok: false,
     latencyMs: Date.now() - started,
-    status: "connected",
-    detail: "Credentials validated and encrypted with AES-256-GCM (workspace AAD).",
-  };
+    status: "error",
+    detail,
+  });
+
+  if (!trimmed) return fail("No credential configured for this connector.");
+
+  switch (slug) {
+    case "mysql_readonly": {
+      if (!/^mysql2?:\/\//i.test(trimmed)) return fail("Invalid connection URI. Expected mysql://user:pass@host:3306/db");
+      return testMysqlReadonly(started, trimmed.replace(/^mysql2:/i, "mysql:"));
+    }
+
+    case "postgres_readonly": {
+      if (!/^postgres(ql)?:\/\//i.test(trimmed)) return fail("Invalid connection URI. Expected postgresql://user:pass@host:5432/db");
+      return fail(
+        "PostgreSQL connectors are not supported on this server yet: no PostgreSQL driver (pg) is installed, so the connection cannot be verified."
+      );
+    }
+
+    case "custom_mcp": {
+      let serverUrl = trimmed;
+      let authHeader: string | undefined;
+      try {
+        const parsed = JSON.parse(trimmed) as { serverUrl?: string; authHeader?: string };
+        if (parsed.serverUrl) serverUrl = parsed.serverUrl;
+        if (parsed.authHeader) authHeader = parsed.authHeader;
+      } catch {
+        // plain URL
+      }
+      try {
+        const discovery = await discoverRemoteMcpTools(serverUrl, authHeader);
+        return { ok: true, latencyMs: discovery.latencyMs, status: "connected", detail: discovery.note };
+      } catch (err) {
+        return fail((err as Error).message);
+      }
+    }
+
+    case "github":
+      return httpCheck(
+        started,
+        "GitHub",
+        "https://api.github.com/user",
+        {
+          headers: {
+            Authorization: `Bearer ${trimmed}`,
+            Accept: "application/vnd.github+json",
+            "User-Agent": "prompt-master-connector",
+            "X-GitHub-Api-Version": "2022-11-28",
+          },
+        },
+        async (res) => {
+          if (!res.ok) return { error: await httpErrorDetail(res) };
+          const me = (await res.json()) as { login?: string };
+          return `Live GitHub API verified (authenticated as ${me.login ?? "unknown"}).`;
+        }
+      );
+
+    case "discord":
+      return httpCheck(
+        started,
+        "Discord",
+        "https://discord.com/api/v10/users/@me",
+        { headers: { Authorization: `Bot ${trimmed.replace(/^Bot\s+/i, "")}` } },
+        async (res) => {
+          if (!res.ok) return { error: await httpErrorDetail(res) };
+          const me = (await res.json()) as { username?: string; bot?: boolean };
+          if (!me.bot) return { error: "token is valid but does not belong to a bot user." };
+          return `Live Discord API verified (bot ${me.username ?? "unknown"}).`;
+        }
+      );
+
+    case "linear":
+      return httpCheck(
+        started,
+        "Linear",
+        "https://api.linear.app/graphql",
+        {
+          method: "POST",
+          headers: {
+            Authorization: trimmed.startsWith("lin_api_") ? trimmed : `Bearer ${trimmed.replace(/^Bearer\s+/i, "")}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ query: "{ viewer { id name email } }" }),
+        },
+        async (res) => {
+          if (!res.ok) return { error: await httpErrorDetail(res) };
+          const body = (await res.json()) as { data?: { viewer?: { name?: string } }; errors?: { message?: string }[] };
+          if (body.errors?.length || !body.data?.viewer) {
+            return { error: body.errors?.[0]?.message ?? "viewer query returned no data." };
+          }
+          return `Live Linear GraphQL API verified (viewer ${body.data.viewer.name ?? "unknown"}).`;
+        }
+      );
+
+    case "jira": {
+      const parts = trimmed.split("|").map((p) => p.trim());
+      if (parts.length !== 3 || !parts.every(Boolean)) {
+        return fail("Jira credentials must be formatted as https://your-site.atlassian.net|email@company.com|API_TOKEN");
+      }
+      const [site, email, token] = parts;
+      let siteUrl: URL;
+      try {
+        siteUrl = new URL(site);
+      } catch {
+        return fail("Jira site URL is invalid.");
+      }
+      if (siteUrl.protocol !== "https:") return fail("Jira site URL must use https://");
+      try {
+        await assertPublicNetworkTarget(siteUrl.hostname);
+      } catch (err) {
+        return fail((err as Error).message);
+      }
+      return httpCheck(
+        started,
+        "Jira",
+        `${siteUrl.origin}/rest/api/3/myself`,
+        {
+          headers: {
+            Authorization: `Basic ${Buffer.from(`${email}:${token}`).toString("base64")}`,
+            Accept: "application/json",
+          },
+          redirect: "error",
+        },
+        async (res) => {
+          if (!res.ok) return { error: await httpErrorDetail(res) };
+          const me = (await res.json()) as { displayName?: string };
+          return `Live Jira Cloud API verified (authenticated as ${me.displayName ?? email}).`;
+        }
+      );
+    }
+
+    case "figma":
+      return httpCheck(
+        started,
+        "Figma",
+        "https://api.figma.com/v1/me",
+        { headers: { "X-Figma-Token": trimmed } },
+        async (res) => {
+          if (!res.ok) return { error: await httpErrorDetail(res) };
+          const me = (await res.json()) as { handle?: string; email?: string };
+          return `Live Figma REST API verified (user ${me.handle ?? me.email ?? "unknown"}).`;
+        }
+      );
+
+    case "slack": {
+      if (/^https:\/\/hooks\.slack\.com\//i.test(trimmed)) {
+        // Posting an empty payload is rejected with `no_text` (HTTP 400) by a valid webhook without
+        // sending any message; revoked/unknown webhooks answer 403/404 (`invalid_token`/`no_service`).
+        return httpCheck(
+          started,
+          "Slack webhook",
+          trimmed,
+          { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}", redirect: "error" },
+          async (res) => {
+            const text = (await res.text().catch(() => "")).trim();
+            if (res.status === 400 && /no_text|missing_text/i.test(text)) return "Live Slack incoming webhook verified.";
+            return { error: `HTTP ${res.status}${text ? ` — ${text.slice(0, 120)}` : ""}` };
+          }
+        );
+      }
+      return httpCheck(
+        started,
+        "Slack",
+        "https://slack.com/api/auth.test",
+        { method: "POST", headers: { Authorization: `Bearer ${trimmed.replace(/^Bearer\s+/i, "")}` } },
+        async (res) => {
+          if (!res.ok) return { error: await httpErrorDetail(res) };
+          const body = (await res.json()) as { ok?: boolean; error?: string; team?: string; user?: string };
+          if (!body.ok) return { error: body.error ?? "auth.test returned ok=false" };
+          return `Live Slack API verified (${body.user ?? "bot"} @ ${body.team ?? "workspace"}).`;
+        }
+      );
+    }
+
+    case "sentry": {
+      // Accepts either a bare token (sentry.io) or `https://self-hosted-sentry.example.com|TOKEN`.
+      let base = "https://sentry.io";
+      let token = trimmed;
+      if (trimmed.includes("|")) {
+        const [b, t] = trimmed.split("|").map((p) => p.trim());
+        try {
+          const u = new URL(b);
+          if (u.protocol !== "https:") return fail("Sentry base URL must use https://");
+          await assertPublicNetworkTarget(u.hostname);
+          base = u.origin;
+        } catch (err) {
+          return fail(err instanceof TypeError ? "Sentry base URL is invalid." : (err as Error).message);
+        }
+        token = t ?? "";
+      }
+      if (!token) return fail("Sentry auth token is missing.");
+      return httpCheck(
+        started,
+        "Sentry",
+        `${base}/api/0/organizations/`,
+        { headers: { Authorization: `Bearer ${token}` }, redirect: "error" },
+        async (res) => {
+          if (!res.ok) return { error: await httpErrorDetail(res) };
+          const orgs = (await res.json()) as { slug?: string }[];
+          return `Live Sentry API verified (${Array.isArray(orgs) ? orgs.length : 0} organization(s) visible).`;
+        }
+      );
+    }
+
+    case "vercel":
+      return httpCheck(
+        started,
+        "Vercel",
+        "https://api.vercel.com/v2/user",
+        { headers: { Authorization: `Bearer ${trimmed}` } },
+        async (res) => {
+          if (!res.ok) return { error: await httpErrorDetail(res) };
+          const body = (await res.json()) as { user?: { username?: string } };
+          return `Live Vercel API verified (user ${body.user?.username ?? "unknown"}).`;
+        }
+      );
+
+    default:
+      return fail(`No live verification is implemented for connector type "${slug}".`);
+  }
 }
 
 /**

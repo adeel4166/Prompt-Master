@@ -2,8 +2,17 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { computeCliBinaryHash, encryptCliSessionMetadata } from "@/lib/server/crypto";
+import {
+  HOST_CLI_AUTH_DISABLED_MESSAGE,
+  getCliSpec,
+  hostCliAuthAllowed,
+  readHostCliSessionInfo,
+  verifyHostCliSession,
+  type CliProvider,
+} from "@/lib/server/provider-verify";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
 import type { AIProviderId } from "@/lib/types";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const providerParamSchema = z.enum(["anthropic", "openai", "google"]);
 
@@ -35,16 +44,46 @@ export async function PATCH(request: Request, context: { params: Promise<{ provi
     }
 
     if (parsed.data.action === "refresh_cli") {
-      const exp = new Date(Date.now() + 90 * 86_400_000);
-      const cliCmd = provider === "anthropic" ? "claude" : provider === "openai" ? "codex login --device-auth" : "gemini";
+      if (existing.authMethod !== "cli_oauth") {
+        return NextResponse.json({ error: "This provider is not connected with a CLI session." }, { status: 400 });
+      }
+      if (!hostCliAuthAllowed()) {
+        return NextResponse.json({ error: HOST_CLI_AUTH_DISABLED_MESSAGE }, { status: 403 });
+      }
+      const spec = getCliSpec(provider as CliProvider);
+      const info = readHostCliSessionInfo(spec);
+      const check = info.credentialsPresent
+        ? await verifyHostCliSession(spec)
+        : ({ ok: false, error: `No ${spec.binary} CLI credentials found on this server.` } as const);
+
+      if (!check.ok) {
+        const updated = await tenant.providers.upsert({
+          provider,
+          authMethod: "cli_oauth",
+          encryptedSecret: existing.encryptedSecret,
+          maskedPreview: existing.maskedPreview,
+          accountEmail: existing.accountEmail,
+          subscriptionPlan: existing.subscriptionPlan,
+          cliSessionStatus: "disconnected",
+          expiresAt: null,
+        });
+        await tenant.auditLogs.insert({
+          actor: session.name,
+          action: "PROVIDER_CLI_SESSION_REFRESH_FAILED",
+          target: provider,
+          metadata: { error: check.error },
+        });
+        return NextResponse.json({ ok: false, error: check.error, connection: updated }, { status: 400 });
+      }
+
       const encryptedSecret = encryptCliSessionMetadata(
         {
-          session_id: `sbx-${session.workspaceId.slice(0, 8)}-${provider}-${Date.now().toString(36).slice(-4)}`,
-          account_email: existing.accountEmail ?? session.email,
-          expires_at: exp.toISOString(),
-          cli_binary_hash: computeCliBinaryHash(provider, cliCmd),
+          session_id: `cli-${provider}-${Date.now()}`,
+          account_email: info.accountEmail ?? "",
+          expires_at: "",
+          cli_binary_hash: computeCliBinaryHash(provider, spec.binary),
           provider,
-          subscription_plan: existing.subscriptionPlan ?? undefined,
+          subscription_plan: info.subscriptionPlan ?? undefined,
         },
         session.workspaceId
       );
@@ -54,44 +93,39 @@ export async function PATCH(request: Request, context: { params: Promise<{ provi
         authMethod: "cli_oauth",
         encryptedSecret,
         maskedPreview: existing.maskedPreview,
-        accountEmail: existing.accountEmail,
-        subscriptionPlan: existing.subscriptionPlan,
+        accountEmail: info.accountEmail,
+        subscriptionPlan: info.subscriptionPlan,
         cliSessionStatus: "connected",
-        expiresAt: exp,
+        expiresAt: null,
       });
 
       await tenant.auditLogs.insert({
         actor: session.name,
         action: "PROVIDER_CLI_SESSION_REFRESHED",
         target: provider,
-        metadata: { expiresAt: exp.toISOString() },
+        metadata: { verified: true },
       });
 
       return NextResponse.json({ ok: true, connection: updated });
     }
 
+    // switch_auth: the stored secret is either an API key or CLI session metadata, so switching method
+    // without new, verified credentials would leave the connection pointing at the wrong secret type.
     const nextAuth = parsed.data.authMethod ?? (existing.authMethod === "api_key" ? "cli_oauth" : "api_key");
-    const updated = await tenant.providers.upsert({
-      provider,
-      authMethod: nextAuth,
-      encryptedSecret: existing.encryptedSecret,
-      maskedPreview: existing.maskedPreview,
-      accountEmail: existing.accountEmail,
-      subscriptionPlan: existing.subscriptionPlan,
-      cliSessionStatus: existing.cliSessionStatus === "disconnected" ? "connected" : existing.cliSessionStatus,
-      expiresAt: nextAuth === "cli_oauth" ? existing.expiresAt ?? new Date(Date.now() + 90 * 86_400_000) : null,
-    });
-
-    await tenant.auditLogs.insert({
-      actor: session.name,
-      action: "PROVIDER_AUTH_METHOD_SWITCHED",
-      target: provider,
-      metadata: { authMethod: nextAuth },
-    });
-
-    return NextResponse.json({ ok: true, connection: updated });
+    if (nextAuth === existing.authMethod) {
+      return NextResponse.json({ ok: true, connection: existing });
+    }
+    return NextResponse.json(
+      {
+        error:
+          nextAuth === "api_key"
+            ? "Save and verify an API key via POST /api/providers to switch this provider to API-key auth."
+            : "Link a verified CLI session via /api/providers/cli-auth (action: verify) to switch to CLI auth.",
+      },
+      { status: 400 }
+    );
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }
 
@@ -129,6 +163,6 @@ export async function DELETE(_request: Request, context: { params: Promise<{ pro
 
     return NextResponse.json({ ok: true });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

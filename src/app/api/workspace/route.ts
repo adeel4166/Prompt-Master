@@ -6,6 +6,7 @@ import { getMysqlDb } from "@/lib/server/db";
 import { users, workspaceMembers } from "@/lib/server/schema";
 import { getPlatformSettingsRow } from "@/lib/server/super-admin";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const patchWorkspaceSchema = z.object({
   name: z.string().min(1).max(120).optional(),
@@ -15,7 +16,12 @@ const patchWorkspaceSchema = z.object({
 });
 
 export async function GET() {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const tenant = withWorkspaceScope(session.workspaceId);
   const [
     ws,
@@ -196,7 +202,7 @@ export async function GET() {
       : null,
     sandboxSummary: {
       activeSandboxes: activeSbx,
-      maxSandboxes: ws?.plan === "Team" ? 12 : ws?.plan === "Pro" ? 6 : 2,
+      maxSandboxes: Math.max(1, Number(process.env.WORKER_CONCURRENCY || "2")),
       runs: sbxRuns.map((r) => ({
         id: r.id,
         taskId: r.taskId,
@@ -263,8 +269,8 @@ export async function GET() {
           ? "Project Memory"
           : "Runbooks",
       updatedAt: d.updatedAt.toISOString(),
-      sizeKb: Math.max(1, Math.round(d.content.length / 40)),
-      author: "Workspace Owner",
+      sizeKb: Math.max(1, Math.round(Buffer.byteLength(d.content, "utf8") / 1024)),
+      author: session.name,
       summary: d.content.slice(0, 120),
       content: d.content,
     })),
@@ -358,6 +364,6 @@ export async function PATCH(request: Request) {
 
     return NextResponse.json({ ok: true, workspace: updated });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

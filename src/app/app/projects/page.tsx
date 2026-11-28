@@ -40,7 +40,7 @@ function ProjectsContent() {
   const [dispatchingId, setDispatchingId] = useState<string | null>(null);
 
   const paramProj = searchParams.get("project");
-  const [activeProjectId, setActiveProjectId] = useState<string>(paramProj ?? projects[0]?.id ?? "proj-pulse");
+  const [activeProjectId, setActiveProjectId] = useState<string>(paramProj ?? projects[0]?.id ?? "");
   const [dragTaskId, setDragTaskId] = useState<string | null>(null);
   const [dragOverCol, setDragOverCol] = useState<KanbanColumn | null>(null);
 
@@ -56,11 +56,18 @@ function ProjectsContent() {
     [kanbanTasks, activeProject]
   );
 
-  const assignedAgentIds = Array.from(new Set(projectTasks.map((t) => t.assigneeAgentId)));
+  const assignedAgentIds = Array.from(new Set(projectTasks.map((t) => t.assigneeAgentId).filter(Boolean)));
+  // Real PRs opened by the worker pipeline (tasks carrying a PR number / URL).
+  const projectPrTasks = projectTasks.filter((t) => t.prNumber || t.prUrl);
+
+  const gateCard = (passed: boolean) =>
+    passed ? "border-emerald-500/25 bg-emerald-500/[0.05]" : "border-rose-500/30 bg-rose-500/[0.06]";
+  const gateIcon = (passed: boolean) =>
+    passed ? <CheckCircle2 className="h-4 w-4 text-emerald-500" /> : <XCircle className="h-4 w-4 text-rose-500" />;
 
   const handleDrop = (col: KanbanColumn) => {
     if (dragTaskId) {
-      moveKanbanTask(dragTaskId, col);
+      void moveKanbanTask(dragTaskId, col);
     }
     setDragTaskId(null);
     setDragOverCol(null);
@@ -79,6 +86,15 @@ function ProjectsContent() {
           <RefreshCw className="h-3.5 w-3.5" /> Sync Worker State
         </Button>
       </div>
+
+      {projects.length === 0 && (
+        <Card className="p-10 text-center">
+          <p className="text-sm font-semibold">No projects yet</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Connect GitHub and create a project to start dispatching tasks to agents.
+          </p>
+        </Card>
+      )}
 
       {/* Project Selector Cards */}
       <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
@@ -105,9 +121,9 @@ function ProjectsContent() {
               <div className="mt-3 space-y-1">
                 <div className="flex justify-between text-[11px] text-muted-foreground">
                   <span className="font-mono">{p.repo}</span>
-                  <span>{p.progress}%</span>
+                  <span>{p.progress === null ? "No tasks yet" : `${p.progress}%`}</span>
                 </div>
-                <Progress value={p.progress} className="h-1.5" />
+                <Progress value={p.progress ?? 0} className="h-1.5" />
               </div>
             </button>
           );
@@ -152,22 +168,22 @@ function ProjectsContent() {
                     <p className="mt-1 text-[11px] text-muted-foreground">{activeProject.qualityGates.tests.summary}</p>
                   </div>
 
-                  <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.05] p-3">
+                  <div className={`rounded-xl border p-3 ${gateCard(activeProject.qualityGates.lint.passed)}`}>
                     <div className="flex items-center justify-between font-semibold">
                       <span className="flex items-center gap-1.5">
                         <Code2 className="h-3.5 w-3.5" /> Lint & Types
                       </span>
-                      <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+                      {gateIcon(activeProject.qualityGates.lint.passed)}
                     </div>
                     <p className="mt-1 text-[11px] text-muted-foreground">{activeProject.qualityGates.lint.summary}</p>
                   </div>
 
-                  <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.05] p-3">
+                  <div className={`rounded-xl border p-3 ${gateCard(activeProject.qualityGates.security.passed)}`}>
                     <div className="flex items-center justify-between font-semibold">
                       <span className="flex items-center gap-1.5">
                         <ShieldCheck className="h-3.5 w-3.5" /> Security
                       </span>
-                      <CheckCircle2 className="h-4 w-4 text-emerald-500" />
+                      {gateIcon(activeProject.qualityGates.security.passed)}
                     </div>
                     <p className="mt-1 text-[11px] text-muted-foreground">{activeProject.qualityGates.security.summary}</p>
                   </div>
@@ -176,31 +192,52 @@ function ProjectsContent() {
                 {/* Pull Requests */}
                 <div className="space-y-2">
                   <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                    Pull Requests ({activeProject.pullRequests.length})
+                    Pull Requests ({projectPrTasks.length})
                   </p>
-                  {activeProject.pullRequests.map((pr) => {
-                    const author = agents.find((a) => a.id === pr.authorAgentId);
+                  {projectPrTasks.length === 0 && (
+                    <p className="text-xs text-muted-foreground">No pull requests opened by agents for this project yet.</p>
+                  )}
+                  {projectPrTasks.map((t) => {
+                    const author = agents.find((a) => a.id === t.assigneeAgentId);
+                    const gate = t.qualityGateStatus?.overall;
                     return (
                       <div
-                        key={pr.number}
+                        key={t.id}
                         className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border px-3.5 py-2.5 text-xs"
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
                           <GitPullRequest className="h-4 w-4 text-primary shrink-0" />
                           <div className="min-w-0">
                             <p className="truncate font-semibold">
-                              #{pr.number} {pr.title}
+                              {t.prUrl ? (
+                                <a href={t.prUrl} target="_blank" rel="noreferrer" className="hover:text-primary hover:underline">
+                                  {t.prNumber ? `#${t.prNumber} ` : ""}
+                                  {t.title}
+                                </a>
+                              ) : (
+                                <>
+                                  {t.prNumber ? `#${t.prNumber} ` : ""}
+                                  {t.title}
+                                </>
+                              )}
                             </p>
                             <p className="text-[11px] text-muted-foreground">
-                              {author?.name} · <span className="font-mono">{pr.branch}</span> · +{pr.additions}/-{pr.deletions}
+                              {author?.name ?? "Unassigned"}
+                              {t.branchName ? (
+                                <>
+                                  {" "}· <span className="font-mono">{t.branchName}</span>
+                                </>
+                              ) : null}
                             </p>
                           </div>
                         </div>
                         <div className="flex items-center gap-1.5">
-                          <Badge variant={pr.testsPassed ? "green" : "red"}>{pr.testsPassed ? "Tests ✓" : "Tests ✗"}</Badge>
-                          <Badge variant={pr.status === "merged" ? "purple" : pr.status === "open" ? "green" : "yellow"}>
-                            {pr.status.replace("_", " ")}
-                          </Badge>
+                          {gate && (
+                            <Badge variant={gate === "passed" ? "green" : gate === "failed" ? "red" : "yellow"}>
+                              Gates {gate}
+                            </Badge>
+                          )}
+                          <Badge variant={t.column === "done" ? "purple" : "green"}>{t.column.replace("_", " ")}</Badge>
                         </div>
                       </div>
                     );
@@ -215,6 +252,9 @@ function ProjectsContent() {
                 <CardTitle>Agents on {activeProject.name}</CardTitle>
               </CardHeader>
               <CardContent className="space-y-2.5">
+                {assignedAgentIds.length === 0 && (
+                  <p className="text-xs text-muted-foreground">No agents assigned to tasks in this project yet.</p>
+                )}
                 {assignedAgentIds.map((aid) => {
                   const ag = agents.find((a) => a.id === aid);
                   if (!ag) return null;
@@ -227,7 +267,7 @@ function ProjectsContent() {
                       <AgentAvatar initials={ag.avatarInitials} color={ag.avatarColor} status={ag.status} size="sm" />
                       <div className="min-w-0">
                         <p className="truncate text-xs font-semibold">{ag.name}</p>
-                        <p className="line-clamp-2 text-[11px] text-muted-foreground">{ag.currentTask}</p>
+                        <p className="line-clamp-2 text-[11px] text-muted-foreground">{ag.currentTask || "No task in progress"}</p>
                       </div>
                     </Link>
                   );
@@ -346,7 +386,7 @@ function ProjectsContent() {
                                 <Button
                                   size="sm"
                                   variant="ghost"
-                                  onClick={() => moveKanbanTask(task.id, nextCol.id)}
+                                  onClick={() => void moveKanbanTask(task.id, nextCol.id)}
                                   title={`Move to ${nextCol.title}`}
                                   className="h-6 px-1.5 text-[10px] text-primary"
                                 >

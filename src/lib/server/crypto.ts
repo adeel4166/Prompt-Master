@@ -19,8 +19,10 @@ function getMasterKey(): Buffer {
   if (raw && /^[0-9a-fA-F]{64}$/.test(raw.trim())) {
     return Buffer.from(raw.trim(), "hex");
   }
-  const fallbackSeed = raw || process.env.AUTH_SECRET || "prompt-master-mysql-phase0-dev-key";
-  return crypto.createHash("sha256").update(fallbackSeed).digest();
+  if (!raw || raw.trim().length < 32) {
+    throw new Error("MASTER_ENCRYPTION_KEY must be set (64 hex chars, or a 32+ char passphrase).");
+  }
+  return crypto.createHash("sha256").update(raw).digest();
 }
 
 /**

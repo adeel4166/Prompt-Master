@@ -6,6 +6,7 @@ import { requireSession } from "@/lib/server/auth";
 import { getMysqlDb } from "@/lib/server/db";
 import { paymentRequests, platformPlans } from "@/lib/server/schema";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const upgradeSchema = z.object({
   requestedPlan: z.enum(["Pro", "Team"]),
@@ -33,7 +34,32 @@ export async function POST(request: Request) {
       .from(platformPlans)
       .where(eq(platformPlans.id, parsed.data.requestedPlan))
       .limit(1);
-    const monthlyPrice = planRows[0]?.monthlyPriceUsd ?? (parsed.data.requestedPlan === "Team" ? 249 : 99);
+    if (!planRows[0]) {
+      return NextResponse.json(
+        { error: `The ${parsed.data.requestedPlan} plan is not configured on this platform. Contact support.` },
+        { status: 409 }
+      );
+    }
+    const monthlyPrice = planRows[0].monthlyPriceUsd;
+    if (!(monthlyPrice > 0)) {
+      return NextResponse.json({ error: `The ${parsed.data.requestedPlan} plan has no price configured.` }, { status: 409 });
+    }
+
+    // Reject duplicate submissions of the same transaction reference, and only one pending request at a time.
+    const existingRows = await db
+      .select({ id: paymentRequests.id, status: paymentRequests.status, transactionReference: paymentRequests.transactionReference })
+      .from(paymentRequests)
+      .where(eq(paymentRequests.workspaceId, session.workspaceId));
+    const txRef = parsed.data.transactionReference.trim();
+    if (existingRows.some((r) => r.transactionReference.toLowerCase() === txRef.toLowerCase() && r.status !== "rejected")) {
+      return NextResponse.json({ error: "This transaction reference has already been submitted." }, { status: 409 });
+    }
+    if (existingRows.some((r) => r.status === "pending")) {
+      return NextResponse.json(
+        { error: "You already have a pending upgrade request. Wait for it to be reviewed before submitting another." },
+        { status: 409 }
+      );
+    }
     const amountUsd =
       parsed.data.billingCycle === "yearly"
         ? Number((monthlyPrice * 12 * 0.8).toFixed(2)) // 20% yearly discount
@@ -67,6 +93,6 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ ok: true, id, amountUsd, status: "pending" }, { status: 201 });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

@@ -371,8 +371,8 @@ export default function ConnectorsPage() {
                       <Badge variant="yellow">{holdCount} Hold (Approval)</Badge>
                       <Badge variant="red">{denyCount} Deny</Badge>
                       <span className="text-muted-foreground ml-auto text-[10px]">
-                        {conn.discoveredTools.length} tools · synced{" "}
-                        {conn.lastSyncAt ? formatRelativeTime(conn.lastSyncAt) : "just now"}
+                        {conn.discoveredTools.length} tools ·{" "}
+                        {conn.lastSyncAt ? `synced ${formatRelativeTime(conn.lastSyncAt)}` : "never synced"}
                       </span>
                     </div>
 

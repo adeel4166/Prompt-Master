@@ -1,6 +1,6 @@
 "use client";
 
-import React, { Suspense, useEffect, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import {
   User,
@@ -13,7 +13,6 @@ import {
   CheckCircle2,
   KeyRound,
   Download,
-  Mail,
   Plus,
   Terminal,
   RefreshCw,
@@ -21,8 +20,10 @@ import {
   ExternalLink,
   ShieldCheck,
   Cpu,
+  Copy,
 } from "lucide-react";
 import { useWorkspaceStore, type NotificationSettings } from "@/lib/store";
+import { apiRequest } from "@/lib/api-client";
 import { BillingUpgradePanel } from "@/components/settings/billing-upgrade-panel";
 import { ProviderSubscriptionsPanel } from "@/components/settings/provider-subscriptions-panel";
 import { PRODUCT_NAME } from "@/lib/config";
@@ -34,15 +35,15 @@ import {
   CardHeader,
   CardTitle,
   Input,
-  Progress,
   Select,
   Switch,
 } from "@/components/ui/primitives";
 import { Dialog } from "@/components/ui/dialog";
-import { formatCurrency, formatRelativeTime } from "@/lib/utils";
+import { formatCurrency, formatRelativeTime, formatTokens } from "@/lib/utils";
 import type { TeamRole, AIProviderId, AIAuthMethod } from "@/lib/types";
 
 type SettingsTab = "profile" | "security" | "billing" | "team" | "notifications" | "audit" | "reports";
+type CliProviderId = "anthropic" | "openai" | "google";
 
 const TABS: { id: SettingsTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: "profile", label: "Profile & 2FA", icon: User },
@@ -54,19 +55,177 @@ const TABS: { id: SettingsTab; label: string; icon: React.ComponentType<{ classN
   { id: "reports", label: "Reports", icon: FileBarChart2 },
 ];
 
+const CLI_PROVIDERS: CliProviderId[] = ["anthropic", "openai", "google"];
+const isCliProvider = (id: AIProviderId | null): id is CliProviderId => !!id && (CLI_PROVIDERS as string[]).includes(id);
+
+interface CliProbeState {
+  checking: boolean;
+  installed: boolean | null;
+  version: string | null;
+  authenticated: boolean;
+  installCmd: string;
+  loginCmdDisplay: string;
+  terminalOutput: string;
+  authUrl: string | null;
+  deviceCode: string | null;
+  error: string | null;
+}
+
+const EMPTY_PROBE: CliProbeState = {
+  checking: false,
+  installed: null,
+  version: null,
+  authenticated: false,
+  installCmd: "",
+  loginCmdDisplay: "",
+  terminalOutput: "",
+  authUrl: null,
+  deviceCode: null,
+  error: null,
+};
+
+interface WeeklyReportSummary {
+  generatedAt: string;
+  workspace: string;
+  plan: string;
+  summary: {
+    departments: number;
+    agents: number;
+    avgHrScore: number;
+    tasksInReviewOrDone: number;
+    totalTasks: number;
+    pendingApprovals: number;
+    sandboxRuns: number;
+    totalTokens: number;
+    apiSpendUsd: number;
+    storageUsedGb: number;
+    storageQuotaGb: number;
+  };
+  hrEvaluationsCount: number;
+}
+
+interface TwoFactorStatus {
+  totpEnabled: boolean;
+  twoFactorVerified: boolean;
+  setup: { base32: string; otpauthUrl: string } | null;
+}
+
+function TwoFactorCard() {
+  const pushToast = useWorkspaceStore((s) => s.pushToast);
+  const [status, setStatus] = useState<TwoFactorStatus | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [code, setCode] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+
+  const load = useCallback(async () => {
+    const res = await apiRequest<TwoFactorStatus>("/api/auth/2fa");
+    if (res.ok && res.data) {
+      setStatus(res.data);
+      setLoadError(null);
+    } else {
+      setLoadError(res.error ?? "Could not load 2FA status.");
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const enroll = async () => {
+    if (!status?.setup || !/^\d{6}$/.test(code.trim())) return;
+    setSubmitting(true);
+    const res = await apiRequest("/api/auth/2fa", {
+      method: "POST",
+      body: { code: code.trim(), setupSecret: status.setup.base32, enable: true },
+    });
+    setSubmitting(false);
+    if (!res.ok) {
+      pushToast({ title: "2FA not enabled", description: res.error, variant: "destructive" });
+      return;
+    }
+    setCode("");
+    pushToast({ title: "2FA Enabled", description: "Your authenticator app is now required for Red approvals.", variant: "success" });
+    await load();
+    void useWorkspaceStore.getState().refreshWorkspaceLive();
+  };
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Two-Factor Authentication (2FA)</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4 text-xs">
+        {loadError && <p className="font-medium text-destructive">{loadError}</p>}
+        {!status && !loadError && <p className="text-muted-foreground">Loading 2FA status...</p>}
+        {status?.totpEnabled && (
+          <div className="flex items-center gap-2 rounded-xl bg-emerald-500/10 p-3.5 text-emerald-700 dark:text-emerald-300">
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            <span>
+              Authenticator app (TOTP) is enabled for your account
+              {status.twoFactorVerified ? " and verified for this session." : "."}
+            </span>
+          </div>
+        )}
+        {status && !status.totpEnabled && status.setup && (
+          <div className="space-y-3 rounded-xl border border-border p-4">
+            <div>
+              <p className="font-semibold">Set up an authenticator app (TOTP)</p>
+              <p className="mt-0.5 text-muted-foreground">
+                Required for Red-level production approvals. Add this secret to your authenticator app, then enter the 6-digit code it shows.
+              </p>
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-3 py-2">
+              <code className="break-all font-mono text-[11px]">{status.setup.base32}</code>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(status.setup?.base32 ?? "");
+                  pushToast({ title: "Secret copied" });
+                }}
+                className="inline-flex shrink-0 items-center gap-1 font-semibold text-primary hover:underline"
+              >
+                <Copy className="h-3 w-3" /> Copy
+              </button>
+            </div>
+            <a href={status.setup.otpauthUrl} className="inline-flex items-center gap-1 font-medium text-primary hover:underline">
+              Open in authenticator app <ExternalLink className="h-3 w-3" />
+            </a>
+            <div className="flex gap-2">
+              <Input
+                inputMode="numeric"
+                maxLength={6}
+                placeholder="6-digit code"
+                value={code}
+                onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
+                className="w-36 font-mono"
+              />
+              <Button size="sm" disabled={submitting || code.length !== 6} onClick={() => void enroll()}>
+                {submitting ? "Verifying..." : "Verify & Enable"}
+              </Button>
+            </div>
+          </div>
+        )}
+        {status && !status.totpEnabled && !status.setup && (
+          <p className="text-muted-foreground">2FA is enrolled but not yet active for this session. Sign in again to verify.</p>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 function SettingsContent() {
   const searchParams = useSearchParams();
   const company = useWorkspaceStore((s) => s.company);
-  const apiKeys = useWorkspaceStore((s) => s.apiKeys);
   const currentUser = useWorkspaceStore((s) => s.currentUser);
   const teamMembers = useWorkspaceStore((s) => s.teamMembers);
   const auditLog = useWorkspaceStore((s) => s.auditLog);
-  const invoices = useWorkspaceStore((s) => s.invoices);
   const notificationSettings = useWorkspaceStore((s) => s.notificationSettings);
   const updateNotificationSetting = useWorkspaceStore((s) => s.updateNotificationSetting);
   const updateCompanyProfile = useWorkspaceStore((s) => s.updateCompanyProfile);
   const inviteTeamMember = useWorkspaceStore((s) => s.inviteTeamMember);
   const pushToast = useWorkspaceStore((s) => s.pushToast);
+  const discordConnection = useWorkspaceStore((s) => s.discordConnection);
+  const githubInstallation = useWorkspaceStore((s) => s.githubInstallation);
 
   const aiConnections = useWorkspaceStore((s) => s.aiConnections);
   const updateAIProviderAuth = useWorkspaceStore((s) => s.updateAIProviderAuth);
@@ -87,62 +246,118 @@ function SettingsContent() {
     }
   }, [paramTab]);
 
-  const [twoFactorOn, setTwoFactorOn] = useState(true);
   const [auditSearch, setAuditSearch] = useState("");
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteName, setInviteName] = useState("");
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<TeamRole>("Approver");
+  const [inviting, setInviting] = useState(false);
 
   // AI Connection configuration modal state
   const [providerModalOpen, setProviderModalOpen] = useState(false);
   const [editingProviderId, setEditingProviderId] = useState<AIProviderId | null>(null);
   const [selectedAuthMethod, setSelectedAuthMethod] = useState<AIAuthMethod>("api_key");
   const [modalApiKey, setModalApiKey] = useState("");
-  const [modalEmail, setModalEmail] = useState("");
-  const [modalPlan, setModalPlan] = useState("");
-  const [cliAuthStep, setCliAuthStep] = useState<"idle" | "awaiting_code" | "verified">("idle");
-  const [cliPasteCode, setCliPasteCode] = useState("");
+  const [savingKey, setSavingKey] = useState(false);
+  const [cliProbe, setCliProbe] = useState<CliProbeState>(EMPTY_PROBE);
+
+  // Weekly report (real numbers from GET /api/reports/weekly?format=json)
+  const [report, setReport] = useState<WeeklyReportSummary | null>(null);
+  const [reportError, setReportError] = useState<string | null>(null);
+  const [reportLoading, setReportLoading] = useState(false);
+
+  const loadReport = useCallback(async () => {
+    setReportLoading(true);
+    const res = await apiRequest<WeeklyReportSummary>("/api/reports/weekly?format=json");
+    setReportLoading(false);
+    if (res.ok && res.data) {
+      setReport(res.data);
+      setReportError(null);
+    } else {
+      setReportError(res.error ?? "Could not generate the report.");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab === "reports" && !report && !reportLoading) void loadReport();
+  }, [tab, report, reportLoading, loadReport]);
 
   const activeEditingConnection = aiConnections.find((c) => c.providerId === editingProviderId);
+  const editingName = activeEditingConnection?.name ?? activeEditingConnection?.providerName ?? editingProviderId ?? "AI Provider";
+
+  const runCliAction = useCallback(
+    async (providerId: CliProviderId, action: "check" | "start_login" | "verify") => {
+      setCliProbe((prev) => ({ ...prev, checking: true, error: null }));
+      const res = await fetch("/api/providers/cli-auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ provider: providerId, action }),
+      }).catch((err: Error) => err);
+      if (res instanceof Error) {
+        setCliProbe((prev) => ({ ...prev, checking: false, error: res.message }));
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      setCliProbe({
+        checking: false,
+        installed: data.installed ?? false,
+        version: data.version ?? null,
+        authenticated: Boolean(data.authenticated),
+        installCmd: data.installCmd || "",
+        loginCmdDisplay: data.loginCmdDisplay || "",
+        terminalOutput:
+          data.terminalOutput ||
+          (data.installed
+            ? `${data.loginCmdDisplay || providerId} detected (${data.version || "installed"}) — credentials ${
+                data.authenticated ? "found" : "not found yet"
+              }`
+            : data.installCmd
+            ? `CLI not installed on this server. Install with: ${data.installCmd}`
+            : ""),
+        authUrl: data.authUrl || null,
+        deviceCode: data.deviceCode || null,
+        error: res.ok ? null : data.error || "CLI request failed",
+      });
+      if (action === "verify" && res.ok) {
+        pushToast({
+          title: `${editingName} CLI session linked`,
+          description: data.connection?.accountEmail ? `Signed in as ${data.connection.accountEmail}.` : undefined,
+          variant: "success",
+        });
+        setProviderModalOpen(false);
+        await useWorkspaceStore.getState().refreshWorkspaceLive();
+      }
+    },
+    [editingName, pushToast]
+  );
 
   const openProviderModal = (providerId: AIProviderId) => {
     const conn = aiConnections.find((c) => c.providerId === providerId);
     if (!conn) return;
     setEditingProviderId(providerId);
     setSelectedAuthMethod(conn.authMethod);
-    setModalApiKey(conn.apiKeyMasked ?? "");
-    setModalEmail(conn.accountEmail ?? "founder@novacraft.ai");
-    setModalPlan(conn.subscriptionPlan ?? (providerId === "anthropic" ? "Claude Max (Team)" : providerId === "openai" ? "ChatGPT Plus / Codex Pro" : "Google Cloud / Gemini Advanced"));
-    setCliAuthStep(conn.cliSessionStatus === "connected" ? "verified" : "idle");
-    setCliPasteCode("");
+    setModalApiKey("");
+    setCliProbe(EMPTY_PROBE);
     setProviderModalOpen(true);
   };
 
-  const saveProviderConfiguration = () => {
-    if (!editingProviderId) return;
-    if (selectedAuthMethod === "api_key") {
-      const masked = modalApiKey.trim().length > 8 ? modalApiKey.slice(0, 7) + "..." + modalApiKey.slice(-4) : (modalApiKey.trim() || "sk-ant-...custom");
-      updateAIProviderAuth(editingProviderId, "api_key", {
-        apiKeyMasked: masked,
-      });
-      pushToast({
-        title: `API Key updated for ${activeEditingConnection?.name ?? activeEditingConnection?.providerName ?? editingProviderId}`,
-        description: "Encrypted and stored in company KMS vault.",
-        variant: "success",
-      });
-    } else {
-      updateAIProviderAuth(editingProviderId, "cli_oauth", {
-        accountEmail: modalEmail.trim() || "founder@novacraft.ai",
-        subscriptionPlan: modalPlan.trim() || "Pro Subscription",
-      });
-      pushToast({
-        title: `CLI Session authenticated for ${activeEditingConnection?.name ?? activeEditingConnection?.providerName ?? editingProviderId}`,
-        description: "Official CLI session active inside cloud sandbox (90-day validity).",
-        variant: "success",
-      });
+  useEffect(() => {
+    if (providerModalOpen && selectedAuthMethod === "cli_oauth" && isCliProvider(editingProviderId)) {
+      void runCliAction(editingProviderId, "check");
     }
-    setProviderModalOpen(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [providerModalOpen, selectedAuthMethod, editingProviderId]);
+
+  const saveApiKey = async () => {
+    if (!editingProviderId || !modalApiKey.trim()) return;
+    setSavingKey(true);
+    const ok = await updateAIProviderAuth(editingProviderId, "api_key", { rawApiKey: modalApiKey.trim() });
+    setSavingKey(false);
+    if (ok) {
+      setModalApiKey("");
+      setProviderModalOpen(false);
+    }
   };
 
   const filteredAudit = auditLog.filter(
@@ -156,7 +371,7 @@ function SettingsContent() {
       <div>
         <h1 className="text-2xl font-bold tracking-tight">Settings</h1>
         <p className="text-xs text-muted-foreground">
-          Manage your profile, 2FA, BYOK API keys, plan & storage quota, team RBAC, notifications, audit log, and weekly executive reports.
+          Manage your profile, 2FA, AI provider credentials, plan & storage quota, team roles, notifications, audit log, and executive reports.
         </p>
       </div>
 
@@ -196,13 +411,13 @@ function SettingsContent() {
                 <label className="text-xs font-medium" htmlFor="prof-name">
                   Full Name
                 </label>
-                <Input id="prof-name" defaultValue={currentUser?.name || ""} />
+                <Input id="prof-name" value={currentUser?.name || ""} disabled readOnly />
               </div>
               <div className="space-y-1">
                 <label className="text-xs font-medium" htmlFor="prof-email">
                   Work Email
                 </label>
-                <Input id="prof-email" defaultValue={currentUser?.email || ""} disabled />
+                <Input id="prof-email" value={currentUser?.email || ""} disabled readOnly />
               </div>
               <div className="space-y-1">
                 <label className="text-xs font-medium" htmlFor="prof-company">
@@ -214,39 +429,17 @@ function SettingsContent() {
                   onChange={(e) => setCompanyNameDraft(e.target.value)}
                 />
               </div>
-              <Button size="sm" onClick={() => updateCompanyProfile(companyNameDraft)}>
+              <Button
+                size="sm"
+                disabled={!companyNameDraft.trim() || companyNameDraft.trim() === company.name}
+                onClick={() => void updateCompanyProfile(companyNameDraft)}
+              >
                 Save Changes
               </Button>
             </CardContent>
           </Card>
 
-          <Card>
-            <CardHeader>
-              <CardTitle>Two-Factor Authentication (2FA)</CardTitle>
-            </CardHeader>
-            <CardContent className="space-y-4 text-xs">
-              <div className="flex items-center justify-between rounded-xl border border-border p-4">
-                <div>
-                  <p className="font-semibold">Authenticator App (TOTP)</p>
-                  <p className="mt-0.5 text-muted-foreground">
-                    Required for all Red-level production approvals, key rotations, and Emergency Off overrides.
-                  </p>
-                </div>
-                <Switch
-                  checked={twoFactorOn}
-                  onCheckedChange={(v) => {
-                    setTwoFactorOn(v);
-                    pushToast({ title: v ? "2FA Enabled" : "2FA Disabled", variant: v ? "success" : "warning" });
-                  }}
-                  ariaLabel="Toggle two-factor authentication"
-                />
-              </div>
-              <div className="rounded-xl bg-emerald-500/10 p-3.5 text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
-                <CheckCircle2 className="h-4 w-4 shrink-0" />
-                <span>8 backup recovery codes generated and stored safely.</span>
-              </div>
-            </CardContent>
-          </Card>
+          <TwoFactorCard />
         </div>
       )}
 
@@ -256,179 +449,152 @@ function SettingsContent() {
           {/* Real-Time Per-Provider Subscriptions, Token Quotas, Rate Limits & Login/Logout */}
           <ProviderSubscriptionsPanel />
           <Card>
-            <CardHeader className="flex flex-row items-center justify-between pb-3">
-              <div>
-                <CardTitle className="flex items-center gap-2">
-                  <KeyRound className="h-4 w-4 text-primary" /> AI Provider Connections & Credentials
-                </CardTitle>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Connect Anthropic Claude, OpenAI Codex, and Google Gemini using either your direct BYOK API keys or native CLI subscription sessions.
-                </p>
-              </div>
-              <Badge variant="blue" className="hidden sm:inline-flex items-center gap-1">
-                <ShieldCheck className="h-3 w-3 text-primary" /> Unmodified Sandbox CLI
-              </Badge>
+            <CardHeader className="pb-3">
+              <CardTitle className="flex items-center gap-2">
+                <KeyRound className="h-4 w-4 text-primary" /> AI Provider Connections & Credentials
+              </CardTitle>
+              <p className="mt-1 text-xs text-muted-foreground">
+                Switch each provider between a direct BYOK API key and a verified official CLI subscription session.
+              </p>
             </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="rounded-xl border border-dashed border-primary/30 bg-primary/5 p-3 text-xs flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
-                  <Terminal className="h-4 w-4 text-primary shrink-0" />
-                  <span className="text-muted-foreground">
-                    <strong className="text-foreground">Sandbox Multi-Provider Engine:</strong> Run multiple AI providers simultaneously (e.g., Claude via CLI Login + Gemini via API Key). Agents can independently route to their dedicated credential source.
-                  </span>
+            <CardContent className="space-y-3">
+              {aiConnections.length === 0 && (
+                <div className="rounded-xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
+                  No AI providers connected yet. Connect one above to let agents run.
                 </div>
-                <Badge variant="green" className="text-[10px] shrink-0">Official CLIs</Badge>
-              </div>
+              )}
+              {aiConnections.map((conn) => {
+                const isCli = conn.authMethod === "cli_oauth";
+                const sessionStatus = conn.cliSessionStatus ?? conn.status;
+                const isExpiring = sessionStatus === "expiring_soon";
+                const isDisconnected = sessionStatus === "disconnected";
+                const expiresDate = conn.sessionExpiresAt ? new Date(conn.sessionExpiresAt) : null;
 
-              <div className="space-y-3">
-                {aiConnections.map((conn) => {
-                  const isCli = conn.authMethod === "cli_oauth";
-                  const isExpiring = conn.cliSessionStatus === "expiring_soon";
-                  const isDisconnected = conn.cliSessionStatus === "disconnected";
+                return (
+                  <div
+                    key={conn.providerId}
+                    className="flex flex-col gap-3 rounded-xl border border-border p-4 text-xs transition-colors hover:border-primary/40 sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Cpu className="h-4 w-4 text-primary" />
+                        <span className="text-sm font-bold text-foreground">{conn.providerName ?? conn.name}</span>
+                        <Badge variant={isCli ? "blue" : "outline"} className="font-mono text-[10px]">
+                          {isCli ? "CLI Session" : "API Key (BYOK)"}
+                        </Badge>
+                        <Badge variant={isDisconnected ? "grey" : isExpiring ? "yellow" : "green"} className="text-[10px]">
+                          {isDisconnected ? "Disconnected" : isExpiring ? "Expiring Soon" : "Connected"}
+                        </Badge>
+                      </div>
 
-                  return (
-                    <div
-                      key={conn.providerId}
-                      className="flex flex-col gap-3 rounded-xl border border-border p-4 text-xs transition-colors hover:border-primary/40 sm:flex-row sm:items-center sm:justify-between"
-                    >
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Cpu className="h-4 w-4 text-primary" />
-                          <span className="font-bold text-sm text-foreground">{conn.providerName}</span>
-                          <Badge variant={isCli ? "blue" : "outline"} className="font-mono text-[10px]">
-                            {isCli ? "CLI OAuth Session" : "API Key (BYOK)"}
-                          </Badge>
-                          <Badge
-                            variant={
-                              isDisconnected ? "grey" : isExpiring ? "yellow" : "green"
-                            }
-                            className="capitalize text-[10px]"
-                          >
-                            {isDisconnected ? "Disconnected" : isExpiring ? "Expiring Soon" : "Connected"}
-                          </Badge>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
-                          {isCli ? (
-                            <>
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
+                        {isCli ? (
+                          <>
+                            {conn.subscriptionPlan && (
                               <span>
-                                Account: <strong className="text-foreground">{conn.subscriptionPlan}</strong> ({conn.accountEmail || "connected"})
+                                Plan: <strong className="text-foreground">{conn.subscriptionPlan}</strong>
                               </span>
+                            )}
+                            {conn.accountEmail && <span>Account: {conn.accountEmail}</span>}
+                            {conn.cliCommand && (
                               <span>
                                 CLI: <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-primary">{conn.cliCommand}</code>
                               </span>
-                              {conn.sessionExpiresAt && (
-                                <span className={isExpiring ? "font-semibold text-amber-600 dark:text-amber-400" : ""}>
-                                  Session refresh due: {new Date(conn.sessionExpiresAt).toLocaleDateString()}
-                                </span>
-                              )}
-                            </>
-                          ) : (
-                            <>
-                              <span>
-                                Key Identifier: <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">{conn.apiKeyMasked || "sk-ant-...vault"}</code>
+                            )}
+                            {expiresDate && !Number.isNaN(expiresDate.getTime()) && (
+                              <span className={isExpiring ? "font-semibold text-amber-600 dark:text-amber-400" : ""}>
+                                Session expires: {expiresDate.toLocaleDateString()}
                               </span>
-                              <span>Stored in private workspace KMS vault</span>
-                            </>
-                          )}
-                          <span>Validated {formatRelativeTime(conn.lastValidatedAt || conn.connectedAt)}</span>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => openProviderModal(conn.providerId)}
-                        >
-                          Switch Auth Method
-                        </Button>
-
-                        {isCli && !isDisconnected && (
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            onClick={() => {
-                              refreshCLISession(conn.providerId);
-                              pushToast({
-                                title: `CLI Session Refreshed`,
-                                description: `${conn.providerName} session extended for another 90 days inside sandbox.`,
-                                variant: "success",
-                              });
-                            }}
-                          >
-                            <RefreshCw className="h-3.5 w-3.5 mr-1" /> Refresh Session
-                          </Button>
-                        )}
-
-                        {!isCli && !isDisconnected && (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => openProviderModal(conn.providerId)}
-                          >
-                            Rotate Key
-                          </Button>
-                        )}
-
-                        {!isDisconnected ? (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="text-muted-foreground hover:text-destructive"
-                            onClick={() => {
-                              disconnectAIProvider(conn.providerId);
-                              pushToast({
-                                title: `${conn.providerName} Disconnected`,
-                                description: `Agents using this provider will fall back to workspace defaults.`,
-                                variant: "default",
-                              });
-                            }}
-                          >
-                            <Unlink className="h-3.5 w-3.5" />
-                          </Button>
+                            )}
+                          </>
                         ) : (
-                          <Button
-                            size="sm"
-                            variant="default"
-                            onClick={() => openProviderModal(conn.providerId)}
-                          >
-                            Reconnect
-                          </Button>
+                          <span>
+                            Key:{" "}
+                            <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">
+                              {conn.apiKeyMasked || "not set"}
+                            </code>
+                          </span>
+                        )}
+                        {(conn.lastValidatedAt || conn.connectedAt) && (
+                          <span>Updated {formatRelativeTime(conn.lastValidatedAt || conn.connectedAt)}</span>
                         )}
                       </div>
                     </div>
-                  );
-                })}
-              </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button size="sm" variant="outline" onClick={() => openProviderModal(conn.providerId)}>
+                        {isDisconnected ? "Reconnect" : isCli ? "Switch Auth Method" : "Rotate Key / Switch"}
+                      </Button>
+
+                      {isCli && !isDisconnected && (
+                        <Button size="sm" variant="secondary" onClick={() => void refreshCLISession(conn.providerId)}>
+                          <RefreshCw className="mr-1 h-3.5 w-3.5" /> Refresh Session
+                        </Button>
+                      )}
+
+                      {!isDisconnected && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="text-muted-foreground hover:text-destructive"
+                          aria-label={`Disconnect ${conn.providerName ?? conn.name}`}
+                          onClick={() => void disconnectAIProvider(conn.providerId)}
+                        >
+                          <Unlink className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </CardContent>
           </Card>
 
           <Card>
             <CardHeader>
-              <CardTitle>Active Sessions & Guardrail Policies</CardTitle>
+              <CardTitle>Connected Control Channels</CardTitle>
             </CardHeader>
             <CardContent className="space-y-2 text-xs">
               <div className="flex items-center justify-between rounded-xl bg-muted/40 p-3">
                 <div>
-                  <p className="font-semibold">Chrome on Windows 11 · Current Session</p>
-                  <p className="text-muted-foreground">2FA verified · IP 192.168.1.42 (San Francisco, US)</p>
+                  <p className="font-semibold">Current dashboard session</p>
+                  <p className="text-muted-foreground">
+                    {currentUser ? `${currentUser.name} · ${currentUser.email} · ${currentUser.role}` : "—"}
+                  </p>
                 </div>
                 <Badge variant="green">Active</Badge>
               </div>
               <div className="flex items-center justify-between rounded-xl bg-muted/40 p-3">
                 <div>
-                  <p className="font-semibold">Discord Bot Gateway (NovaCraft HQ)</p>
-                  <p className="text-muted-foreground">Scoped to #ceo-briefings, #approvals-gate, #engineering-ship</p>
+                  <p className="font-semibold">
+                    Discord Bot{discordConnection?.guildName ? ` (${discordConnection.guildName})` : ""}
+                  </p>
+                  <p className="text-muted-foreground">
+                    {discordConnection?.connected
+                      ? discordConnection.lastHeartbeatAt
+                        ? `Last heartbeat ${formatRelativeTime(discordConnection.lastHeartbeatAt)}`
+                        : "Connected — no heartbeat received yet"
+                      : "Not connected"}
+                  </p>
                 </div>
-                <Badge variant="green">Verified</Badge>
+                <Badge variant={discordConnection?.connected ? "green" : "grey"}>
+                  {discordConnection?.connected ? "Connected" : "Not connected"}
+                </Badge>
               </div>
               <div className="flex items-center justify-between rounded-xl bg-muted/40 p-3">
                 <div>
-                  <p className="font-semibold">Cloud Sandbox Daemon (Docker Runtime)</p>
-                  <p className="text-muted-foreground">Runs official unmodified CLIs with isolated non-root token storage</p>
+                  <p className="font-semibold">
+                    GitHub{githubInstallation?.org ? ` (${githubInstallation.org})` : ""}
+                  </p>
+                  <p className="text-muted-foreground">
+                    {githubInstallation
+                      ? `${githubInstallation.connectedRepos.length} repositories · updated ${formatRelativeTime(githubInstallation.updatedAt)}`
+                      : "Not connected"}
+                  </p>
                 </div>
-                <Badge variant="green">Verified Sandbox</Badge>
+                <Badge variant={githubInstallation?.status === "active" ? "green" : "grey"}>
+                  {githubInstallation ? githubInstallation.status : "Not connected"}
+                </Badge>
               </div>
             </CardContent>
           </Card>
@@ -442,44 +608,48 @@ function SettingsContent() {
       {tab === "team" && (
         <Card className="overflow-hidden">
           <CardHeader className="flex-row items-center justify-between space-y-0">
-            <CardTitle>Team Members & RBAC Roles ({teamMembers.length})</CardTitle>
+            <CardTitle>Team Members & Roles ({teamMembers.length})</CardTitle>
             <Button size="sm" onClick={() => setInviteOpen(true)}>
               <Plus className="h-4 w-4" /> Invite Member
             </Button>
           </CardHeader>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-y border-border bg-muted/50 text-[11px] uppercase text-muted-foreground">
-                <tr>
-                  <th className="px-4 py-3">Member</th>
-                  <th className="px-4 py-3">Role</th>
-                  <th className="px-4 py-3">2FA Status</th>
-                  <th className="px-4 py-3">Last Active</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border">
-                {teamMembers.map((tm) => (
-                  <tr key={tm.id}>
-                    <td className="px-4 py-3">
-                      <p className="font-semibold">{tm.name}</p>
-                      <p className="text-[11px] text-muted-foreground">{tm.email}</p>
-                    </td>
-                    <td className="px-4 py-3">
-                      <Badge variant={tm.role === "Owner" ? "purple" : tm.role === "Admin" ? "default" : "secondary"}>
-                        {tm.role}
-                      </Badge>
-                    </td>
-                    <td className="px-4 py-3">
-                      <Badge variant={tm.twoFactorEnabled ? "green" : "yellow"}>
-                        {tm.twoFactorEnabled ? "Enabled" : "Not set"}
-                      </Badge>
-                    </td>
-                    <td className="px-4 py-3 text-muted-foreground">{tm.lastActive}</td>
+          {teamMembers.length === 0 ? (
+            <div className="border-t border-border p-6 text-center text-xs text-muted-foreground">No team members found.</div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-y border-border bg-muted/50 text-[11px] uppercase text-muted-foreground">
+                  <tr>
+                    <th className="px-4 py-3">Member</th>
+                    <th className="px-4 py-3">Role</th>
+                    <th className="px-4 py-3">2FA Status</th>
+                    <th className="px-4 py-3">Last Active</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {teamMembers.map((tm) => (
+                    <tr key={tm.id}>
+                      <td className="px-4 py-3">
+                        <p className="font-semibold">{tm.name}</p>
+                        <p className="text-[11px] text-muted-foreground">{tm.email}</p>
+                      </td>
+                      <td className="px-4 py-3">
+                        <Badge variant={tm.role === "Owner" ? "purple" : tm.role === "Admin" ? "default" : "secondary"}>
+                          {tm.role}
+                        </Badge>
+                      </td>
+                      <td className="px-4 py-3">
+                        <Badge variant={tm.twoFactorEnabled ? "green" : "yellow"}>
+                          {tm.twoFactorEnabled ? "Enabled" : "Not set"}
+                        </Badge>
+                      </td>
+                      <td className="px-4 py-3 text-muted-foreground">{tm.lastActive}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </Card>
       )}
 
@@ -488,6 +658,9 @@ function SettingsContent() {
         <Card>
           <CardHeader>
             <CardTitle>Notification Routing (Dashboard vs Discord vs Email)</CardTitle>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Changes are recorded in the audit log. Preferences are not yet stored server-side, so they reset on reload.
+            </p>
           </CardHeader>
           <CardContent className="overflow-x-auto">
             <table className="w-full text-left text-xs">
@@ -504,8 +677,8 @@ function SettingsContent() {
                   [
                     { key: "approvals", label: "Pending Approvals (Green/Yellow/Red)" },
                     { key: "stuckAgents", label: "Stuck Agent & Retry Loop Alerts" },
-                    { key: "budgetWarnings", label: "80% Budget Warning & 100% Auto-Pause" },
-                    { key: "weeklyReports", label: "Weekly Executive PDF Digest" },
+                    { key: "budgetWarnings", label: "Budget Warnings & Auto-Pause" },
+                    { key: "weeklyReports", label: "Weekly Executive Report" },
                   ] as { key: keyof NotificationSettings; label: string }[]
                 ).map((row) => (
                   <tr key={row.key}>
@@ -515,7 +688,7 @@ function SettingsContent() {
                         <div className="inline-flex justify-center">
                           <Switch
                             checked={notificationSettings[row.key][ch]}
-                            onCheckedChange={(v) => updateNotificationSetting(row.key, ch, v)}
+                            onCheckedChange={(v) => void updateNotificationSetting(row.key, ch, v)}
                             ariaLabel={`${row.label} via ${ch}`}
                           />
                         </div>
@@ -533,7 +706,7 @@ function SettingsContent() {
       {tab === "audit" && (
         <Card className="overflow-hidden">
           <CardHeader className="flex-row flex-wrap items-center justify-between gap-3 space-y-0">
-            <CardTitle>Immutable Audit Log ({filteredAudit.length})</CardTitle>
+            <CardTitle>Audit Log ({filteredAudit.length})</CardTitle>
             <Input
               value={auditSearch}
               onChange={(e) => setAuditSearch(e.target.value)}
@@ -541,101 +714,108 @@ function SettingsContent() {
               className="w-64"
             />
           </CardHeader>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-y border-border bg-muted/50 text-[11px] uppercase text-muted-foreground">
-                <tr>
-                  <th className="px-4 py-3">When</th>
-                  <th className="px-4 py-3">Actor</th>
-                  <th className="px-4 py-3">Action</th>
-                  <th className="px-4 py-3">Target</th>
-                  <th className="px-4 py-3">Approved By</th>
-                  <th className="px-4 py-3">Channel</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border">
-                {filteredAudit.map((entry) => (
-                  <tr key={entry.id}>
-                    <td className="px-4 py-3 text-muted-foreground whitespace-nowrap">{formatRelativeTime(entry.timestamp)}</td>
-                    <td className="px-4 py-3 font-semibold">{entry.actor}</td>
-                    <td className="px-4 py-3">{entry.action}</td>
-                    <td className="px-4 py-3 text-muted-foreground">{entry.target}</td>
-                    <td className="px-4 py-3">{entry.approvedBy}</td>
-                    <td className="px-4 py-3">
-                      <Badge variant="outline">{entry.channel}</Badge>
-                    </td>
+          {filteredAudit.length === 0 ? (
+            <div className="border-t border-border p-6 text-center text-xs text-muted-foreground">
+              {auditLog.length === 0 ? "No audit events recorded yet." : "No entries match your search."}
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-y border-border bg-muted/50 text-[11px] uppercase text-muted-foreground">
+                  <tr>
+                    <th className="px-4 py-3">When</th>
+                    <th className="px-4 py-3">Actor</th>
+                    <th className="px-4 py-3">Action</th>
+                    <th className="px-4 py-3">Target</th>
+                    <th className="px-4 py-3">Approved By</th>
+                    <th className="px-4 py-3">Channel</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {filteredAudit.map((entry) => (
+                    <tr key={entry.id}>
+                      <td className="whitespace-nowrap px-4 py-3 text-muted-foreground">{formatRelativeTime(entry.timestamp)}</td>
+                      <td className="px-4 py-3 font-semibold">{entry.actor}</td>
+                      <td className="px-4 py-3">{entry.action}</td>
+                      <td className="px-4 py-3 text-muted-foreground">{entry.target}</td>
+                      <td className="px-4 py-3">{entry.approvedBy}</td>
+                      <td className="px-4 py-3">
+                        <Badge variant="outline">{entry.channel}</Badge>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </Card>
       )}
 
-      {/* WEEKLY REPORTS PREVIEW */}
+      {/* WEEKLY REPORT (live) */}
       {tab === "reports" && (
         <Card>
           <CardHeader className="flex-row flex-wrap items-center justify-between gap-3 space-y-0 border-b border-border">
             <div>
-              <CardTitle>Weekly Executive Report Preview (Nov 20 – Nov 27, 2026)</CardTitle>
-              <p className="mt-1 text-xs text-muted-foreground">Delivered every Monday at 08:00 AM via Email & PDF</p>
+              <CardTitle>Executive Report</CardTitle>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {report ? `Generated ${new Date(report.generatedAt).toLocaleString()} from live workspace data` : "Generated on demand from live workspace data"}
+              </p>
             </div>
             <div className="flex items-center gap-2">
-              <Button size="sm" variant="outline" onClick={() => pushToast({ title: "PDF Downloaded (mock)", variant: "success" })}>
-                <Download className="h-3.5 w-3.5" /> Export PDF
+              <Button size="sm" variant="outline" disabled={reportLoading} onClick={() => void loadReport()}>
+                <RefreshCw className="h-3.5 w-3.5" /> {reportLoading ? "Generating..." : "Regenerate"}
               </Button>
-              <Button size="sm" onClick={() => pushToast({ title: "Test Report Emailed to alex@novacraft.ai", variant: "success" })}>
-                <Mail className="h-3.5 w-3.5" /> Send Test Email
-              </Button>
+              <a href="/api/reports/weekly?format=md" download>
+                <Button size="sm" variant="outline">
+                  <Download className="h-3.5 w-3.5" /> Markdown (.md)
+                </Button>
+              </a>
+              <a href="/api/reports/weekly?format=json" download>
+                <Button size="sm">
+                  <Download className="h-3.5 w-3.5" /> JSON (.json)
+                </Button>
+              </a>
             </div>
           </CardHeader>
           <CardContent className="p-6">
-            <div className="mx-auto max-w-2xl rounded-2xl border border-border bg-muted/20 p-6 space-y-5 text-xs">
-              <div className="flex items-center justify-between border-b border-border pb-4">
-                <div>
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-primary">{PRODUCT_NAME} · Weekly Digest</p>
-                  <h3 className="text-lg font-bold mt-0.5">{company.name} — Operations Summary</h3>
+            {reportError && <p className="text-xs font-medium text-destructive">{reportError}</p>}
+            {!report && !reportError && <p className="text-xs text-muted-foreground">Generating report...</p>}
+            {report && (
+              <div className="mx-auto max-w-2xl space-y-5 rounded-2xl border border-border bg-muted/20 p-6 text-xs">
+                <div className="flex items-center justify-between border-b border-border pb-4">
+                  <div>
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-primary">{PRODUCT_NAME} · Executive Report</p>
+                    <h3 className="mt-0.5 text-lg font-bold">{report.workspace} — Operations Summary</h3>
+                  </div>
+                  <Badge variant="outline">{report.plan} plan</Badge>
                 </div>
-                <Badge variant="green">Overall Health: Good</Badge>
-              </div>
 
-              <div className="grid grid-cols-3 gap-3 text-center">
-                <div className="rounded-xl bg-card border border-border p-3">
-                  <p className="text-muted-foreground">PRs Merged</p>
-                  <p className="mt-1 text-xl font-bold">27</p>
+                <div className="grid grid-cols-2 gap-3 text-center sm:grid-cols-3">
+                  {[
+                    { label: "Tasks in Review/Done", value: `${report.summary.tasksInReviewOrDone}/${report.summary.totalTasks}` },
+                    { label: "API Spend (BYOK)", value: formatCurrency(report.summary.apiSpendUsd) },
+                    { label: "Avg Brief Score", value: report.summary.agents > 0 ? `${report.summary.avgHrScore}/100` : "—" },
+                    { label: "Pending Approvals", value: String(report.summary.pendingApprovals) },
+                    { label: "Sandbox Runs", value: String(report.summary.sandboxRuns) },
+                    { label: "Tokens Processed", value: formatTokens(report.summary.totalTokens) },
+                  ].map((kpi) => (
+                    <div key={kpi.label} className="rounded-xl border border-border bg-card p-3">
+                      <p className="text-muted-foreground">{kpi.label}</p>
+                      <p className="mt-1 text-xl font-bold">{kpi.value}</p>
+                    </div>
+                  ))}
                 </div>
-                <div className="rounded-xl bg-card border border-border p-3">
-                  <p className="text-muted-foreground">Weekly AI Spend</p>
-                  <p className="mt-1 text-xl font-bold">$154.20</p>
-                </div>
-                <div className="rounded-xl bg-card border border-border p-3">
-                  <p className="text-muted-foreground">Avg Brief Score</p>
-                  <p className="mt-1 text-xl font-bold">87/100</p>
-                </div>
-              </div>
 
-              <div className="space-y-2">
-                <p className="font-bold">CEO Jarvis Highlights</p>
-                <ul className="list-disc pl-4 space-y-1 text-muted-foreground">
-                  <li>Engineering shipped Stripe idempotency ledger and workspace export worker ahead of sprint target.</li>
-                  <li>QA experienced a checkout fixture timeout spike — Training TRN-201 projected to recover +14 pts.</li>
-                  <li>100% of Red production actions were 2FA-verified with zero unauthorized merges.</li>
+                <ul className="list-disc space-y-1 pl-4 text-muted-foreground">
+                  <li>
+                    {report.summary.departments} departments · {report.summary.agents} agents · {report.hrEvaluationsCount} HR evaluations on record
+                  </li>
+                  <li>
+                    Storage: {report.summary.storageUsedGb} GB of {report.summary.storageQuotaGb} GB
+                  </li>
                 </ul>
               </div>
-
-              <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border pt-4">
-                <a href="/api/reports/weekly?format=md" download>
-                  <Button size="sm" variant="outline">
-                    <Download className="h-3.5 w-3.5" /> Download Markdown (.md)
-                  </Button>
-                </a>
-                <a href="/api/reports/weekly?format=json" download>
-                  <Button size="sm">
-                    <Download className="h-3.5 w-3.5" /> Download JSON (.json)
-                  </Button>
-                </a>
-              </div>
-            </div>
+            )}
           </CardContent>
         </Card>
       )}
@@ -643,10 +823,13 @@ function SettingsContent() {
       {/* Invite Team Member Modal */}
       <Dialog open={inviteOpen} onClose={() => setInviteOpen(false)} title="Invite Team Member">
         <form
-          onSubmit={(e) => {
+          onSubmit={async (e) => {
             e.preventDefault();
             if (!inviteName.trim() || !inviteEmail.trim()) return;
-            inviteTeamMember(inviteName.trim(), inviteEmail.trim(), inviteRole);
+            setInviting(true);
+            const ok = await inviteTeamMember(inviteName.trim(), inviteEmail.trim(), inviteRole);
+            setInviting(false);
+            if (!ok) return;
             setInviteName("");
             setInviteEmail("");
             setInviteOpen(false);
@@ -680,7 +863,9 @@ function SettingsContent() {
             <Button type="button" variant="outline" onClick={() => setInviteOpen(false)}>
               Cancel
             </Button>
-            <Button type="submit">Send Invite</Button>
+            <Button type="submit" disabled={inviting}>
+              {inviting ? "Sending..." : "Send Invite"}
+            </Button>
           </div>
         </form>
       </Dialog>
@@ -689,31 +874,28 @@ function SettingsContent() {
       <Dialog
         open={providerModalOpen}
         onClose={() => setProviderModalOpen(false)}
-        title={`Configure ${activeEditingConnection?.name ?? activeEditingConnection?.providerName ?? "AI Provider"}`}
-        description="Choose whether agents running this model consume direct BYOK API tokens or your official CLI subscription session."
+        title={`Configure ${editingName}`}
+        description="Choose whether agents using this provider consume a direct BYOK API key or a verified official CLI subscription session."
         className="max-w-lg"
       >
         <div className="space-y-4 text-xs">
           {/* Method Selector Tabs */}
-          <div className="grid grid-cols-2 gap-2 rounded-xl border border-border p-1 bg-muted/30">
+          <div className="grid grid-cols-2 gap-2 rounded-xl border border-border bg-muted/30 p-1">
             <button
               type="button"
               onClick={() => setSelectedAuthMethod("api_key")}
               className={`flex items-center justify-center gap-1.5 rounded-lg py-2 font-medium transition-all ${
-                selectedAuthMethod === "api_key"
-                  ? "bg-primary text-primary-foreground shadow-sm"
-                  : "text-muted-foreground hover:text-foreground"
+                selectedAuthMethod === "api_key" ? "bg-primary text-primary-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
               }`}
             >
               <KeyRound className="h-3.5 w-3.5" /> API Key (BYOK)
             </button>
             <button
               type="button"
+              disabled={!isCliProvider(editingProviderId)}
               onClick={() => setSelectedAuthMethod("cli_oauth")}
-              className={`flex items-center justify-center gap-1.5 rounded-lg py-2 font-medium transition-all ${
-                selectedAuthMethod === "cli_oauth"
-                  ? "bg-primary text-primary-foreground shadow-sm"
-                  : "text-muted-foreground hover:text-foreground"
+              className={`flex items-center justify-center gap-1.5 rounded-lg py-2 font-medium transition-all disabled:cursor-not-allowed disabled:opacity-50 ${
+                selectedAuthMethod === "cli_oauth" ? "bg-primary text-primary-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
               }`}
             >
               <Terminal className="h-3.5 w-3.5" /> CLI Subscription
@@ -721,7 +903,7 @@ function SettingsContent() {
           </div>
 
           {selectedAuthMethod === "api_key" ? (
-            <div className="space-y-3 rounded-xl border border-border p-3.5 bg-card">
+            <div className="space-y-3 rounded-xl border border-border bg-card p-3.5">
               <div className="space-y-1">
                 <label className="text-xs font-semibold" htmlFor="cfg-api-key">
                   Secret API Key
@@ -729,137 +911,115 @@ function SettingsContent() {
                 <Input
                   id="cfg-api-key"
                   type="password"
+                  autoComplete="off"
                   placeholder={
-                    editingProviderId === "anthropic"
-                      ? "sk-ant-api03-..."
-                      : editingProviderId === "openai"
-                      ? "sk-proj-..."
-                      : "AIzaSy..."
+                    editingProviderId === "anthropic" ? "sk-ant-api03-..." : editingProviderId === "openai" ? "sk-proj-..." : "Paste API key"
                   }
                   value={modalApiKey}
                   onChange={(e) => setModalApiKey(e.target.value)}
                 />
                 <p className="text-[11px] text-muted-foreground">
-                  Your key is stored encrypted in your company KMS enclave and billed directly by {activeEditingConnection?.providerName}.
+                  {activeEditingConnection?.apiKeyMasked && activeEditingConnection.authMethod === "api_key"
+                    ? `Current key: ${activeEditingConnection.apiKeyMasked}. `
+                    : ""}
+                  The key is encrypted server-side and billed directly by the provider.
                 </p>
               </div>
-
-              <div className="rounded-lg bg-muted/40 p-2.5 text-[11px] text-muted-foreground flex items-center justify-between">
-                <span>Direct Provider Billing:</span>
-                <span className="font-semibold text-foreground">Zero platform markup</span>
+              <div className="flex justify-end gap-2 border-t border-border pt-3">
+                <Button type="button" variant="outline" onClick={() => setProviderModalOpen(false)}>
+                  Cancel
+                </Button>
+                <Button type="button" disabled={savingKey || !modalApiKey.trim()} onClick={() => void saveApiKey()}>
+                  {savingKey ? "Validating..." : "Validate & Save Key"}
+                </Button>
               </div>
             </div>
-          ) : (
-            <div className="space-y-3 rounded-xl border border-border p-3.5 bg-card">
-              <div className="space-y-1">
-                <label className="text-xs font-semibold">Associated Account Email</label>
-                <Input
-                  type="email"
-                  placeholder="founder@company.com"
-                  value={modalEmail}
-                  onChange={(e) => setModalEmail(e.target.value)}
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label className="text-xs font-semibold">Subscription Tier / Plan</label>
-                <Input
-                  placeholder="e.g. Claude Max (Team), ChatGPT Plus / Codex Pro"
-                  value={modalPlan}
-                  onChange={(e) => setModalPlan(e.target.value)}
-                />
-              </div>
-
-              {/* Simulated CLI Terminal flow */}
-              <div className="rounded-xl border border-border/80 bg-slate-950 p-3 font-mono text-[11px] text-slate-100 dark:bg-black space-y-2">
-                <div className="flex items-center justify-between text-slate-400 border-b border-slate-800 pb-1.5 text-[10px]">
-                  <span>sandbox:~$ {activeEditingConnection?.cliCommand || "cli auth"}</span>
-                  <Badge variant="blue" className="text-[9px] py-0">Isolated Sandbox</Badge>
+          ) : isCliProvider(editingProviderId) ? (
+            <div className="space-y-3 rounded-xl border border-border bg-card p-3.5">
+              <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
+                <div className="flex items-center justify-between text-[10px] text-slate-400">
+                  <span>Server CLI status ({cliProbe.loginCmdDisplay || activeEditingConnection?.cliCommand || editingProviderId})</span>
+                  {cliProbe.checking ? (
+                    <span className="text-amber-400">Checking...</span>
+                  ) : cliProbe.installed ? (
+                    <span className="text-emerald-400">● Installed {cliProbe.version ? `(${cliProbe.version})` : ""}</span>
+                  ) : cliProbe.installed === false ? (
+                    <span className="text-rose-400">● Not installed</span>
+                  ) : null}
                 </div>
-
-                {cliAuthStep === "idle" && (
-                  <div className="space-y-2 pt-1">
-                    <p className="text-slate-300">
-                      Click to initiate OAuth device authorization inside the cloud sandbox.
-                    </p>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      className="w-full text-xs"
-                      onClick={() => setCliAuthStep("awaiting_code")}
-                    >
-                      Launch Sandbox CLI Handshake
-                    </Button>
+                <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap leading-relaxed text-emerald-300">
+                  {cliProbe.terminalOutput || (cliProbe.checking ? "Probing CLI..." : "")}
+                </pre>
+                {cliProbe.deviceCode && (
+                  <div className="flex items-center justify-between rounded-lg border border-emerald-500/30 bg-slate-900 px-3 py-2">
+                    <span className="text-slate-400">Device Code:</span>
+                    <strong className="text-sm tracking-widest text-emerald-300">{cliProbe.deviceCode}</strong>
                   </div>
                 )}
-
-                {cliAuthStep === "awaiting_code" && (
-                  <div className="space-y-2 pt-1">
-                    <p className="text-emerald-400">
-                      Authentication session generated. Authorize in your browser:
-                    </p>
-                    <a
-                      href="#"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        pushToast({ title: "Mock auth portal opened in new tab", variant: "default" });
-                      }}
-                      className="flex items-center gap-1 text-sky-400 underline"
-                    >
-                      https://auth.{editingProviderId || "ai"}.com/cli/authorize <ExternalLink className="h-3 w-3" />
-                    </a>
-                    <div className="flex gap-2">
-                      <Input
-                        placeholder="Paste auth code or click verify..."
-                        value={cliPasteCode}
-                        onChange={(e) => setCliPasteCode(e.target.value)}
-                        className="bg-slate-900 border-slate-700 text-xs text-white"
-                      />
-                      <Button
-                        size="sm"
-                        variant="success"
-                        onClick={() => {
-                          setCliAuthStep("verified");
-                          pushToast({ title: "CLI Session verified successfully", variant: "success" });
-                        }}
-                      >
-                        Verify
-                      </Button>
-                    </div>
-                  </div>
-                )}
-
-                {cliAuthStep === "verified" && (
-                  <div className="flex items-center justify-between text-emerald-400 py-1">
-                    <span className="flex items-center gap-1.5">
-                      <CheckCircle2 className="h-4 w-4" /> CLI Session Verified (Valid 90 days)
-                    </span>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="text-slate-400 hover:text-white h-6 text-[10px]"
-                      onClick={() => setCliAuthStep("awaiting_code")}
-                    >
-                      Re-verify
-                    </Button>
-                  </div>
+                {cliProbe.authUrl && (
+                  <a
+                    href={cliProbe.authUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 font-sans text-xs font-semibold text-primary-foreground hover:bg-primary/90"
+                  >
+                    Open sign-in page <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
                 )}
               </div>
 
-              <p className="text-[11px] text-muted-foreground flex items-center gap-1">
-                <ShieldCheck className="h-3.5 w-3.5 text-primary" /> Runs official unmodified CLI inside your private cloud sandbox.
+              {cliProbe.installed === false && cliProbe.installCmd && (
+                <div className="flex items-center justify-between rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2">
+                  <span className="font-mono text-[11px]">{cliProbe.installCmd}</span>
+                  <button
+                    type="button"
+                    onClick={() => void navigator.clipboard.writeText(cliProbe.installCmd)}
+                    className="inline-flex items-center gap-1 font-semibold text-primary hover:underline"
+                  >
+                    <Copy className="h-3 w-3" /> Copy
+                  </button>
+                </div>
+              )}
+
+              {cliProbe.error && <p className="font-medium text-destructive">{cliProbe.error}</p>}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={cliProbe.checking}
+                    onClick={() => void runCliAction(editingProviderId, "check")}
+                  >
+                    Re-check
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={cliProbe.checking || cliProbe.installed === false}
+                    onClick={() => void runCliAction(editingProviderId, "start_login")}
+                  >
+                    <Terminal className="h-3.5 w-3.5" /> Start Login
+                  </Button>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={cliProbe.checking || !cliProbe.authenticated}
+                  onClick={() => void runCliAction(editingProviderId, "verify")}
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" /> Verify &amp; Link
+                </Button>
+              </div>
+              <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                <ShieldCheck className="h-3.5 w-3.5 text-primary" /> A session is only linked after the server detects real CLI credentials.
               </p>
             </div>
+          ) : (
+            <p className="text-muted-foreground">CLI sign-in is not available for this provider.</p>
           )}
-
-          <div className="flex justify-end gap-2 pt-2 border-t border-border">
-            <Button type="button" variant="outline" onClick={() => setProviderModalOpen(false)}>
-              Cancel
-            </Button>
-            <Button type="button" onClick={saveProviderConfiguration}>
-              Save Connection
-            </Button>
-          </div>
         </div>
       </Dialog>
     </div>

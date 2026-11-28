@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const batchSchema = z.object({ ids: z.array(z.string().min(1)).min(1) });
 
@@ -28,6 +29,6 @@ export async function POST(request: Request) {
     }
     return NextResponse.json({ approvedIds });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

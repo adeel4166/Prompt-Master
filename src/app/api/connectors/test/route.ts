@@ -4,6 +4,7 @@ import { requireSession } from "@/lib/server/auth";
 import { decryptSecret } from "@/lib/server/crypto";
 import { assertReadOnlySql, testConnectorConnection } from "@/lib/server/connectors";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const testSchema = z.object({
   connectorId: z.string().optional(),
@@ -57,10 +58,11 @@ export async function POST(request: Request) {
         try {
           rawConfig = decryptSecret(existing.encryptedConfig, session.workspaceId);
         } catch {
-          rawConfig = existing.maskedPreview ?? "";
+          return NextResponse.json(
+            { ok: false, status: "error", detail: "Stored connector credential could not be decrypted. Re-enter the credential." },
+            { status: 400 }
+          );
         }
-      } else if (!rawConfig) {
-        rawConfig = existing.maskedPreview ?? "";
       }
 
       const result = await testConnectorConnection(slug, rawConfig);
@@ -82,6 +84,6 @@ export async function POST(request: Request) {
     const result = await testConnectorConnection(slug, rawConfig);
     return NextResponse.json(result);
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

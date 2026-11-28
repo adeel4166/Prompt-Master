@@ -7,7 +7,7 @@ import { useWorkspaceStore } from "@/lib/store";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Progress, Textarea } from "@/components/ui/primitives";
 import { AgentAvatar, HealthBadge } from "@/components/ui/status-ui";
 import { Dialog } from "@/components/ui/dialog";
-import { formatCurrency, formatTokens } from "@/lib/utils";
+import { formatCurrency, formatTokens, pct } from "@/lib/utils";
 
 export default function DepartmentsPage() {
   const departments = useWorkspaceStore((s) => s.departments);
@@ -21,16 +21,20 @@ export default function DepartmentsPage() {
   const [purpose, setPurpose] = useState("");
   const [budget, setBudget] = useState("250");
   const [tokenLimit, setTokenLimit] = useState("800000");
+  const [creating, setCreating] = useState(false);
 
-  const handleCreate = (e: React.FormEvent) => {
+  const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !purpose.trim()) return;
-    createDepartment({
+    if (!name.trim() || !purpose.trim() || creating) return;
+    setCreating(true);
+    const id = await createDepartment({
       name: name.trim(),
       purpose: purpose.trim(),
-      monthlyBudgetUsd: Number(budget) || 250,
-      tokenLimit: Number(tokenLimit) || 800_000,
+      monthlyBudgetUsd: Number(budget),
+      tokenLimit: Number(tokenLimit),
     });
+    setCreating(false);
+    if (!id) return; // store already toasted the server error; keep the dialog open
     setName("");
     setPurpose("");
     setCreateOpen(false);
@@ -57,11 +61,22 @@ export default function DepartmentsPage() {
         </div>
       </div>
 
+      {departments.length === 0 && (
+        <Card className="p-10 text-center">
+          <Building2 className="mx-auto h-8 w-8 text-muted-foreground" />
+          <p className="mt-3 text-sm font-semibold">No departments yet</p>
+          <p className="mt-1 text-xs text-muted-foreground">Create a department to give your agents a room, budget and token ceiling.</p>
+          <Button size="sm" className="mt-4" onClick={() => setCreateOpen(true)}>
+            <Plus className="h-4 w-4" /> Create Department
+          </Button>
+        </Card>
+      )}
+
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
         {departments.map((dept) => {
           const deptAgents = agents.filter((a) => a.departmentId === dept.id);
           const deptProjects = projects.filter((p) => p.departmentIds.includes(dept.id));
-          const tokenPct = Math.round((dept.tokensUsed / dept.tokenLimit) * 100);
+          const tokenPct = pct(dept.tokensUsed, dept.tokenLimit);
           const working = deptAgents.filter((a) => a.status === "working").length;
 
           return (
@@ -82,7 +97,7 @@ export default function DepartmentsPage() {
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() => toggleDepartmentPause(dept.id)}
+                    onClick={() => void toggleDepartmentPause(dept.id)}
                     aria-label={`${dept.paused ? "Resume" : "Pause"} ${dept.name}`}
                   >
                     {dept.paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
@@ -97,7 +112,8 @@ export default function DepartmentsPage() {
                   <div className="flex items-center justify-between text-xs">
                     <span className="text-muted-foreground">Daily Token Usage</span>
                     <span className="font-medium">
-                      {formatTokens(dept.tokensUsed)} / {formatTokens(dept.tokenLimit)} ({tokenPct}%)
+                      {formatTokens(dept.tokensUsed)} / {formatTokens(dept.tokenLimit)}
+                      {dept.tokensUsed !== null ? ` (${tokenPct}%)` : ""}
                     </span>
                   </div>
                   <Progress value={tokenPct} />
@@ -113,7 +129,7 @@ export default function DepartmentsPage() {
                   <div className="rounded-lg bg-muted/40 p-2.5">
                     <span className="text-[11px] text-muted-foreground">Monthly Spend</span>
                     <p className="mt-0.5 font-bold">
-                      {formatCurrency(dept.spentUsd)} / ${dept.monthlyBudgetUsd}
+                      {formatCurrency(dept.spentUsd)} / {formatCurrency(dept.monthlyBudgetUsd)}
                     </p>
                   </div>
                   <div className="rounded-lg bg-muted/40 p-2.5">
@@ -155,7 +171,7 @@ export default function DepartmentsPage() {
         title="Create Department"
         description="Provision a new virtual office room with its own budget, token ceiling, and brief."
       >
-        <form onSubmit={handleCreate} className="space-y-4">
+        <form onSubmit={(e) => void handleCreate(e)} className="space-y-4">
           <div className="space-y-1.5">
             <label className="text-xs font-medium" htmlFor="dept-name">
               Department Name
@@ -211,7 +227,9 @@ export default function DepartmentsPage() {
             <Button type="button" variant="outline" onClick={() => setCreateOpen(false)}>
               Cancel
             </Button>
-            <Button type="submit">Create Department</Button>
+            <Button type="submit" disabled={creating}>
+              {creating ? "Creating..." : "Create Department"}
+            </Button>
           </div>
         </form>
       </Dialog>

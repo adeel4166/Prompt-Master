@@ -73,9 +73,11 @@ export interface Department {
   purpose: string;
   health: HealthStatus;
   monthlyBudgetUsd: number;
-  spentUsd: number;
+  /** Month-to-date spend from usage logs; null when the server has not reported it. */
+  spentUsd: number | null;
   tokenLimit: number;
-  tokensUsed: number;
+  /** Tokens used today from usage logs; null when unknown. */
+  tokensUsed: number | null;
   leadAgentId: string;
   roomColor: string;
   paused: boolean;
@@ -134,13 +136,14 @@ export interface Agent {
   model: ModelId;
   level: AgentLevel;
   credentialSource: CredentialSource;
-  score: number; // 0-100 vs brief
-  tokensUsed: number;
+  score: number | null; // 0-100 from HR evaluation; null = not evaluated yet
+  /** Metrics below come from server usage logs / sandbox runs; null means "not reported" (render as —). */
+  tokensUsed: number | null;
   tokenLimit: number;
-  costTodayUsd: number;
-  runtimeHours: number;
-  tasksCompleted: number;
-  cacheHitRate: number; // percentage
+  costTodayUsd: number | null;
+  runtimeHours: number | null;
+  tasksCompleted: number | null;
+  cacheHitRate: number | null; // percentage
   currentTask: string;
   currentProjectId?: string;
   needsTraining: boolean;
@@ -150,7 +153,8 @@ export interface Agent {
   tools: string[];
   memory: AgentMemoryItem[];
   versions: AgentVersion[];
-  firewall: FirewallPolicy;
+  /** null until the server exposes the agent firewall policy. */
+  firewall: FirewallPolicy | null;
   history: { id: string; title: string; date: string; outcome: "passed" | "failed" | "in_progress"; tokens: number }[];
   replayTimeline: TaskReplayStep[];
   deskSlot: number;
@@ -273,7 +277,8 @@ export interface Project {
   status: "active" | "blocked" | "completed";
   repo: string;
   branch: string;
-  progress: number;
+  /** Derived from done/total kanban tasks; null when the project has no tasks. */
+  progress: number | null;
   qualityGates: {
     tests: { passed: boolean; summary: string };
     lint: { passed: boolean; summary: string };

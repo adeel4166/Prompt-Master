@@ -8,8 +8,8 @@ import { PRODUCT_NAME, PRODUCT_SHORT_NAME } from "@/lib/config";
 
 export default function SuperAdminLoginPage() {
   const router = useRouter();
-  const [email, setEmail] = useState("superadmin@promptmaster.io");
-  const [password, setPassword] = useState("SuperAdmin2026!");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
@@ -100,10 +100,6 @@ export default function SuperAdminLoginPage() {
               <ArrowRight className="h-4 w-4" />
             </Button>
 
-            <p className="text-center text-[11px] text-slate-400">
-              Seeded Admin: <span className="font-mono text-slate-200">superadmin@promptmaster.io</span> /{" "}
-              <span className="font-mono text-slate-200">SuperAdmin2026!</span>
-            </p>
           </form>
         </CardContent>
       </Card>

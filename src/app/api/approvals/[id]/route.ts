@@ -4,6 +4,7 @@ import { getUserTotpSecret, requireSession, verifyTotpToken } from "@/lib/server
 import { mergeApprovedPullRequest } from "@/lib/server/github";
 import { recordRejectionFeedbackMemory } from "@/lib/server/knowledge-rag";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const approvalActionSchema = z.discriminatedUnion("action", [
   z.object({
@@ -31,6 +32,12 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       let twoFactorVerified = false;
       if (item.risk === "red") {
         const secret = await getUserTotpSecret(session.userId, session.workspaceId);
+        if (!secret) {
+          return NextResponse.json(
+            { error: "Red approvals require two-factor authentication. Enable 2FA in Settings → Security first." },
+            { status: 403 }
+          );
+        }
         if (parsed.data.totpCode) {
           twoFactorVerified = verifyTotpToken(parsed.data.totpCode, secret);
         }
@@ -44,11 +51,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
         twoFactorVerified = session.twoFactorVerified;
       }
 
-      const updated = await tenant.approvals.updateStatus(id, "approved", {
-        twoFactorVerified,
-        payloadPatch: parsed.data.editedNotes ? { editedNotes: parsed.data.editedNotes } : undefined,
-      });
-
+      // Merge on GitHub FIRST; only mark the approval approved once GitHub confirms the merge.
       let mergeResult: { merged: boolean; sha: string; liveGitHubMerge: boolean; repoFullName: string; prNumber: number } | null = null;
       if (item.source.repoFullName && item.source.prNumber) {
         const merged = await mergeApprovedPullRequest({
@@ -63,9 +66,14 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
           repoFullName: item.source.repoFullName,
           prNumber: item.source.prNumber,
         };
-        if (item.source.taskId) {
-          await tenant.projectTasks.update(item.source.taskId, { kanbanStage: "done" });
-        }
+      }
+
+      const updated = await tenant.approvals.updateStatus(id, "approved", {
+        twoFactorVerified,
+        payloadPatch: parsed.data.editedNotes ? { editedNotes: parsed.data.editedNotes } : undefined,
+      });
+      if (mergeResult && item.source.taskId) {
+        await tenant.projectTasks.update(item.source.taskId, { kanbanStage: "done" });
       }
 
       await tenant.auditLogs.insert({
@@ -111,6 +119,6 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     });
     return NextResponse.json({ approval: updated });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

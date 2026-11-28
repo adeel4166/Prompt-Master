@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { evaluateToolCall } from "@/lib/server/policy-engine";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const evalSchema = z.object({
   agentId: z.string().min(1),
@@ -30,6 +31,6 @@ export async function POST(request: Request) {
     const status = result.decision === "allow" ? 200 : result.decision === "hold" ? 202 : 403;
     return NextResponse.json(result, { status });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

@@ -5,6 +5,8 @@ import { z } from "zod";
 import { hashPassword } from "@/lib/server/auth";
 import { getMysqlDb } from "@/lib/server/db";
 import { emailVerifications, users } from "@/lib/server/schema";
+import { clientIp, rateLimit, tooManyRequests } from "@/lib/server/rate-limit";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const resetSchema = z.object({
   email: z.string().email(),
@@ -14,6 +16,10 @@ const resetSchema = z.object({
 
 export async function POST(request: Request) {
   try {
+    {
+      const wait = rateLimit(`auth/reset-password:${clientIp(request)}`, 10, 15 * 60_000);
+      if (wait) return tooManyRequests(wait);
+    }
     const body = await request.json();
     const parsed = resetSchema.safeParse(body);
     if (!parsed.success) {
@@ -54,6 +60,6 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ ok: true, message: "Password updated successfully. You can now sign in." });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

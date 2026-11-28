@@ -4,6 +4,7 @@ import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { notifyHumanQuestionCreated } from "@/lib/server/discord-notifier";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const createQuestionSchema = z.object({
   agentId: z.string().min(1),
@@ -14,7 +15,12 @@ const createQuestionSchema = z.object({
 });
 
 export async function GET() {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const tenant = withWorkspaceScope(session.workspaceId);
   const rows = await tenant.humanQuestions.list();
   return NextResponse.json({
@@ -67,6 +73,6 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ ok: true, question: created }, { status: 201 });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

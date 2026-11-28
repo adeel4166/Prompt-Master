@@ -1,6 +1,15 @@
 import crypto from "crypto";
+import { composeAgentSystemPrompt, executeModelCall } from "./ai-gateway";
 import { withWorkspaceScope } from "./tenant-db";
-import type { GoldenTaskRunDetail } from "./schema";
+import type { GoldenTaskRunDetail, PromptConfig5Layer, ProposedPromptPatchJson } from "./schema";
+
+/** Per-task judged detail (stored in golden_task_runs.details_json; superset of GoldenTaskRunDetail). */
+export interface GoldenTaskJudgedDetail extends GoldenTaskRunDetail {
+  baselineScore: number;
+  candidateScore: number;
+  baselineCriteria: { criterion: string; met: boolean; reason: string }[];
+  candidateCriteria: { criterion: string; met: boolean; reason: string }[];
+}
 
 export interface GoldenGateResult {
   runId: string;
@@ -9,22 +18,102 @@ export interface GoldenGateResult {
   regressionPct: number;
   passed: boolean;
   blockedByRegressionGuard: boolean;
-  details: GoldenTaskRunDetail[];
+  details: GoldenTaskJudgedDetail[];
+}
+
+/** A golden task counts as "pass" when at least this share of its expected criteria are met. */
+const TASK_PASS_THRESHOLD = 70;
+const MAX_SUITE_SIZE = Math.max(1, Number(process.env.GOLDEN_SUITE_MAX_TASKS || "10"));
+
+/** Applies a training patch (prompt/SOP/boundaries/KPIs only — never model weights) to a prompt config. */
+export function applyPromptPatch(base: PromptConfig5Layer, patch: ProposedPromptPatchJson): PromptConfig5Layer {
+  return {
+    ...base,
+    layer4Boundaries: Array.from(
+      new Set([...base.layer4Boundaries, ...(patch.addedBoundaries ?? patch.proposedChanges.slice(0, 2))])
+    ),
+    layer3JobAndKpis: {
+      ...base.layer3JobAndKpis,
+      kpis: Array.from(new Set([...base.layer3JobAndKpis.kpis, ...(patch.addedKpis ?? [])])),
+    },
+  };
+}
+
+function extractJsonObject(text: string): unknown {
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1];
+  const candidate = fenced ?? text;
+  const start = candidate.indexOf("{");
+  const end = candidate.lastIndexOf("}");
+  if (start === -1 || end <= start) throw new Error("no JSON object found");
+  return JSON.parse(candidate.slice(start, end + 1));
+}
+
+async function judgeOutput(args: {
+  workspaceId: string;
+  agentId: string;
+  departmentId: string;
+  model: string;
+  taskTitle: string;
+  taskPrompt: string;
+  criteria: string[];
+  output: string;
+}): Promise<{ score: number; criteria: { criterion: string; met: boolean; reason: string }[] }> {
+  const judge = await executeModelCall({
+    workspaceId: args.workspaceId,
+    agentId: args.agentId,
+    departmentId: args.departmentId,
+    actor: "Golden Tasks Gatekeeper (LLM judge)",
+    model: args.model,
+    preferredAuth: "auto",
+    skipSkillIndex: true,
+    maxTokens: 1500,
+    systemPrompt:
+      'You are a strict, impartial evaluator. For each expected criterion decide whether the RESPONSE fully satisfies it. Reply ONLY with JSON: {"criteria":[{"criterion":"<verbatim>","met":true|false,"reason":"<short>"}]} with one entry per criterion, in order.',
+    userMessage: [
+      `Golden task: ${args.taskTitle}`,
+      `Task prompt given to the agent:\n${args.taskPrompt}`,
+      `Expected criteria:\n${args.criteria.map((c, i) => `${i + 1}. ${c}`).join("\n")}`,
+      `RESPONSE to evaluate:\n<<<\n${args.output.slice(0, 20_000)}\n>>>`,
+    ].join("\n\n"),
+  });
+
+  let parsed: { criteria?: { criterion?: string; met?: unknown; reason?: string }[] };
+  try {
+    parsed = extractJsonObject(judge.text) as typeof parsed;
+  } catch (err) {
+    throw new Error(
+      `LLM judge returned unparseable output for golden task "${args.taskTitle}" (${(err as Error).message}). No score recorded.`
+    );
+  }
+  const verdicts = Array.isArray(parsed.criteria) ? parsed.criteria : [];
+  if (verdicts.length !== args.criteria.length) {
+    throw new Error(
+      `LLM judge graded ${verdicts.length} of ${args.criteria.length} criteria for golden task "${args.taskTitle}". No score recorded.`
+    );
+  }
+  const criteria = args.criteria.map((c, i) => ({
+    criterion: c,
+    met: verdicts[i]?.met === true,
+    reason: String(verdicts[i]?.reason ?? "").slice(0, 300),
+  }));
+  const score = Number(((criteria.filter((c) => c.met).length / criteria.length) * 100).toFixed(1));
+  return { score, criteria };
 }
 
 /**
  * Golden Tasks Gatekeeper (Phase 3):
- * Runs role-specific golden tasks comparing baseline prompt config vs candidate prompt patch.
- * HARD SAFETY RULE: If candidate_score drops by MORE than 10% compared to baseline_score
- * (`candidateScore < baselineScore * 0.90`), automatically BLOCKS the update and flags it.
+ * Runs each role-specific golden task prompt through the agent's model twice — once with the
+ * baseline (current) prompt config and once with the candidate (patched) config — then grades both
+ * outputs with an LLM-judge call against the task's expected criteria. Scores are the weighted share
+ * of criteria met. HARD SAFETY RULE: if candidate_score drops by MORE than 10% vs baseline_score,
+ * the update is BLOCKED. Throws if there are no golden tasks or any model/judge call fails.
  */
 export async function runGoldenTasksGatekeeper(input: {
   workspaceId: string;
   agentId: string;
   versionId?: string | null;
-  proposedChanges: string[];
-  baselineScoreOverride?: number;
-  simulatedCandidateScoreOverride?: number;
+  candidatePromptConfig: PromptConfig5Layer;
+  baselinePromptConfig?: PromptConfig5Layer;
 }): Promise<GoldenGateResult> {
   const tenant = withWorkspaceScope(input.workspaceId);
   const [agent, tasks] = await Promise.all([
@@ -38,24 +127,71 @@ export async function runGoldenTasksGatekeeper(input: {
       agent.role.toLowerCase().includes(t.role.toLowerCase()) ||
       t.role.toLowerCase().includes(agent.role.toLowerCase())
   );
-  const activeSuite = roleTasks.length >= 3 ? roleTasks : tasks;
+  const activeSuite = (roleTasks.length > 0 ? roleTasks : tasks)
+    .filter((t) => t.promptInput.trim() && t.expectedCriteriaJson.length > 0)
+    .slice(0, MAX_SUITE_SIZE);
+  if (activeSuite.length === 0) {
+    throw new Error(
+      `No golden tasks with a prompt and expected criteria exist for role "${agent.role}". Add golden tasks before running the regression gate.`
+    );
+  }
 
-  const baselineScore = Number(
-    (input.baselineScoreOverride ?? Math.max(55, Math.min(96, agent.score))).toFixed(1)
-  );
+  const baselineCfg = input.baselinePromptConfig ?? agent.promptConfig5Layer;
+  const baselineSystem = composeAgentSystemPrompt(baselineCfg);
+  const candidateSystem = composeAgentSystemPrompt(input.candidatePromptConfig);
 
-  const patchQualityBoost =
-    input.proposedChanges.length > 0 &&
-    input.proposedChanges.every((c) => c.trim().length >= 8)
-      ? Math.min(12, 4 + input.proposedChanges.length * 2)
-      : -15;
+  const runAgent = (systemPrompt: string, label: string, prompt: string) =>
+    executeModelCall({
+      workspaceId: input.workspaceId,
+      agentId: agent.id,
+      departmentId: agent.departmentId,
+      actor: `Golden Tasks Gatekeeper (${label})`,
+      model: agent.model,
+      preferredAuth: agent.credentialSource,
+      skipSkillIndex: true,
+      maxTokens: 2048,
+      systemPrompt,
+      userMessage: prompt,
+    });
 
-  const candidateScore = Number(
-    (
-      input.simulatedCandidateScoreOverride ??
-      Math.max(20, Math.min(98, baselineScore + patchQualityBoost))
-    ).toFixed(1)
-  );
+  const details: GoldenTaskJudgedDetail[] = [];
+  for (const gt of activeSuite) {
+    const [baseOut, candOut] = await Promise.all([
+      runAgent(baselineSystem, "baseline", gt.promptInput),
+      runAgent(candidateSystem, "candidate", gt.promptInput),
+    ]);
+    const judgeArgs = {
+      workspaceId: input.workspaceId,
+      agentId: agent.id,
+      departmentId: agent.departmentId,
+      model: agent.model,
+      taskTitle: gt.title,
+      taskPrompt: gt.promptInput,
+      criteria: gt.expectedCriteriaJson,
+    };
+    const [baseJudge, candJudge] = await Promise.all([
+      judgeOutput({ ...judgeArgs, output: baseOut.text }),
+      judgeOutput({ ...judgeArgs, output: candOut.text }),
+    ]);
+    details.push({
+      taskId: gt.id,
+      title: gt.title,
+      weight: gt.weight,
+      before: baseJudge.score >= TASK_PASS_THRESHOLD ? "pass" : "fail",
+      after: candJudge.score >= TASK_PASS_THRESHOLD ? "pass" : "fail",
+      baselineScore: baseJudge.score,
+      candidateScore: candJudge.score,
+      baselineCriteria: baseJudge.criteria,
+      candidateCriteria: candJudge.criteria,
+    });
+  }
+
+  const weightOf = (d: GoldenTaskJudgedDetail) => (d.weight > 0 ? d.weight : 1);
+  const totalWeight = details.reduce((s, d) => s + weightOf(d), 0);
+  const weighted = (pick: (d: GoldenTaskJudgedDetail) => number) =>
+    Number((details.reduce((s, d) => s + pick(d) * weightOf(d), 0) / totalWeight).toFixed(1));
+  const baselineScore = weighted((d) => d.baselineScore);
+  const candidateScore = weighted((d) => d.candidateScore);
 
   const regressionPct =
     baselineScore > 0
@@ -65,18 +201,6 @@ export async function runGoldenTasksGatekeeper(input: {
   // HARD SAFETY RULE: block if candidate_score drops by > 10% vs baseline_score
   const blockedByRegressionGuard = regressionPct > 10;
   const passed = !blockedByRegressionGuard;
-
-  const details: GoldenTaskRunDetail[] = activeSuite.map((gt, idx) => {
-    const beforePass = baselineScore >= 75 || idx % 2 === 0;
-    const afterPass = passed ? true : idx === 0;
-    return {
-      taskId: gt.id,
-      title: gt.title,
-      before: beforePass ? "pass" : "fail",
-      after: afterPass ? "pass" : "fail",
-      weight: gt.weight,
-    };
-  });
 
   const run = await tenant.goldenTaskRuns.insert({
     agentId: agent.id,
@@ -107,27 +231,31 @@ export async function approveTrainingProposal(input: {
   workspaceId: string;
   proposalId: string;
   actor: string;
-  simulatedCandidateScoreOverride?: number;
 }) {
   const tenant = withWorkspaceScope(input.workspaceId);
   const proposal = await tenant.trainingProposals.getById(input.proposalId);
   if (!proposal) throw new Error(`Training proposal "${input.proposalId}" not found.`);
 
+  if (proposal.status !== "pending") {
+    throw new Error(`Training proposal "${proposal.id}" is already ${proposal.status}.`);
+  }
+
   const agent = await tenant.agents.getById(proposal.agentId);
   if (!agent) throw new Error(`Agent "${proposal.agentId}" not found.`);
 
   const patch = proposal.proposedPromptPatchJson;
+  const nextPromptConfig = applyPromptPatch(agent.promptConfig5Layer, patch);
   const gate = await runGoldenTasksGatekeeper({
     workspaceId: input.workspaceId,
     agentId: agent.id,
-    proposedChanges: patch.proposedChanges ?? [],
-    baselineScoreOverride: proposal.beforeScore,
-    simulatedCandidateScoreOverride: input.simulatedCandidateScoreOverride,
+    baselinePromptConfig: agent.promptConfig5Layer,
+    candidatePromptConfig: nextPromptConfig,
   });
 
   if (gate.blockedByRegressionGuard) {
     await tenant.trainingProposals.update(proposal.id, {
       status: "rejected",
+      beforeScore: gate.baselineScore,
       afterScore: gate.candidateScore,
       proposedPromptPatchJson: { ...patch, regressionBlocked: true },
     });
@@ -158,26 +286,7 @@ export async function approveTrainingProposal(input: {
   }
 
   // Apply prompt/SOP/boundary patch (never model weights) & snapshot immutable agent_versions row
-  const nextPromptConfig = {
-    ...agent.promptConfig5Layer,
-    layer4Boundaries: Array.from(
-      new Set([
-        ...agent.promptConfig5Layer.layer4Boundaries,
-        ...(patch.addedBoundaries ?? patch.proposedChanges.slice(0, 2)),
-      ])
-    ),
-    layer3JobAndKpis: {
-      ...agent.promptConfig5Layer.layer3JobAndKpis,
-      kpis: Array.from(
-        new Set([
-          ...agent.promptConfig5Layer.layer3JobAndKpis.kpis,
-          ...(patch.addedKpis ?? []),
-        ])
-      ),
-    },
-  };
-
-  const versionId = `${agent.id}-${patch.versionTo}-${crypto.randomBytes(2).toString("hex")}`;
+  const versionId = crypto.randomUUID();
   await tenant.agentVersions.create({
     id: versionId,
     agentId: agent.id,
@@ -196,6 +305,7 @@ export async function approveTrainingProposal(input: {
 
   await tenant.trainingProposals.update(proposal.id, {
     status: "approved",
+    beforeScore: gate.baselineScore,
     afterScore: gate.candidateScore,
     proposedPromptPatchJson: {
       ...patch,

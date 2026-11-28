@@ -17,7 +17,7 @@ import { useWorkspaceStore } from "@/lib/store";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Progress } from "@/components/ui/primitives";
 import { ChartFrame } from "@/components/ui/chart-frame";
 import { AgentAvatar, HealthBadge, StatusBadge } from "@/components/ui/status-ui";
-import { formatCurrency, formatTokens } from "@/lib/utils";
+import { formatCurrency, formatTokens, pct } from "@/lib/utils";
 
 export default function DepartmentDetailPage() {
   const params = useParams<{ id: string }>();
@@ -32,7 +32,7 @@ export default function DepartmentDetailPage() {
   const toggleDepartmentPause = useWorkspaceStore((s) => s.toggleDepartmentPause);
   const updateDepartmentTokenLimit = useWorkspaceStore((s) => s.updateDepartmentTokenLimit);
 
-  const [limitDraft, setLimitDraft] = useState(String(dept?.tokenLimit ?? 1_000_000));
+  const [limitDraft, setLimitDraft] = useState(dept ? String(dept.tokenLimit) : "");
 
   if (!dept) {
     return (
@@ -45,7 +45,7 @@ export default function DepartmentDetailPage() {
     );
   }
 
-  const tokenPct = Math.round((dept.tokensUsed / dept.tokenLimit) * 100);
+  const tokenPct = pct(dept.tokensUsed, dept.tokenLimit);
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -63,7 +63,7 @@ export default function DepartmentDetailPage() {
         </div>
 
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => toggleDepartmentPause(dept.id)}>
+          <Button variant="outline" size="sm" onClick={() => void toggleDepartmentPause(dept.id)}>
             {dept.paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
             {dept.paused ? "Resume Department" : "Pause Department"}
           </Button>
@@ -82,6 +82,11 @@ export default function DepartmentDetailPage() {
             <CardTitle>7-Day Performance Score & Output</CardTitle>
           </CardHeader>
           <CardContent>
+            {dept.performanceHistory.length === 0 ? (
+              <div className="flex h-60 items-center justify-center rounded-xl border border-dashed border-border px-6 text-center text-xs text-muted-foreground">
+                No daily performance history has been recorded for this department yet.
+              </div>
+            ) : (
             <ChartFrame className="h-60 w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={dept.performanceHistory}>
@@ -106,6 +111,7 @@ export default function DepartmentDetailPage() {
                 </AreaChart>
               </ResponsiveContainer>
             </ChartFrame>
+            )}
           </CardContent>
         </Card>
 
@@ -120,7 +126,8 @@ export default function DepartmentDetailPage() {
               <div className="flex justify-between text-xs">
                 <span className="text-muted-foreground">Today&apos;s Tokens</span>
                 <span className="font-semibold">
-                  {formatTokens(dept.tokensUsed)} / {formatTokens(dept.tokenLimit)} ({tokenPct}%)
+                  {formatTokens(dept.tokensUsed)} / {formatTokens(dept.tokenLimit)}
+                  {dept.tokensUsed !== null ? ` (${tokenPct}%)` : ""}
                 </span>
               </div>
               <Progress value={tokenPct} />
@@ -141,7 +148,7 @@ export default function DepartmentDetailPage() {
               onSubmit={(e) => {
                 e.preventDefault();
                 const parsed = Number(limitDraft);
-                if (parsed >= 100_000) updateDepartmentTokenLimit(dept.id, parsed);
+                if (parsed >= 100_000) void updateDepartmentTokenLimit(dept.id, parsed);
               }}
               className="space-y-2 border-t border-border pt-3"
             >
@@ -176,6 +183,9 @@ export default function DepartmentDetailPage() {
           </Link>
         </CardHeader>
         <CardContent>
+          {agents.length === 0 && (
+            <p className="py-6 text-center text-xs text-muted-foreground">No agents assigned to this department yet.</p>
+          )}
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
             {agents.map((ag) => (
               <Link
@@ -193,7 +203,7 @@ export default function DepartmentDetailPage() {
                   </div>
                   <StatusBadge status={ag.status} />
                 </div>
-                <p className="mt-2.5 line-clamp-2 text-[11px] text-muted-foreground">{ag.currentTask}</p>
+                <p className="mt-2.5 line-clamp-2 text-[11px] text-muted-foreground">{ag.currentTask || "No task in progress"}</p>
                 <div className="mt-3 flex items-center justify-between text-[11px] text-muted-foreground">
                   <span className="font-mono">{ag.model}</span>
                   <span>
@@ -214,6 +224,9 @@ export default function DepartmentDetailPage() {
           </CardTitle>
         </CardHeader>
         <CardContent className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          {projects.length === 0 && (
+            <p className="py-6 text-center text-xs text-muted-foreground md:col-span-2">No projects linked to this department.</p>
+          )}
           {projects.map((p) => (
             <Link
               key={p.id}
@@ -227,7 +240,11 @@ export default function DepartmentDetailPage() {
                 </Badge>
               </div>
               <p className="text-xs text-muted-foreground">{p.description}</p>
-              <Progress value={p.progress} className="h-1.5" />
+              {p.progress === null ? (
+                <p className="text-[11px] text-muted-foreground">No tasks yet</p>
+              ) : (
+                <Progress value={p.progress} className="h-1.5" />
+              )}
             </Link>
           ))}
         </CardContent>

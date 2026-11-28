@@ -1,10 +1,14 @@
+import { execFile } from "child_process";
 import crypto from "crypto";
-import { desc, eq } from "drizzle-orm";
+import { promisify } from "util";
+import { desc, eq, gte, sql } from "drizzle-orm";
 import { getMysqlDb } from "./db";
+import { createRedisConnection } from "./queue";
 import {
   agents,
   discordConnections,
   githubInstallations,
+  paymentRequests,
   platformAuditLogs,
   platformPlans,
   platformSettings,
@@ -17,6 +21,8 @@ import {
   workspaces,
 } from "./schema";
 import type { VerifiedSession } from "./auth";
+
+const execFileAsync = promisify(execFile);
 
 /**
  * STRICT ZERO-CONTENT PRIVACY RULE:
@@ -61,41 +67,55 @@ export async function getPlatformSettingsRow() {
   return rows[0] ?? defaults;
 }
 
+/** Plan tiers exactly as configured in `platform_plans` (empty if the table has not been seeded). */
 export async function getPlatformPlansRows() {
   const db = getMysqlDb();
-  const defaults = [
-    { id: "Free" as const, monthlyPriceUsd: 0, storageQuotaGb: 5, maxAgents: 5, maxDepartments: 3, monthlySandboxCap: 100, builtInVoiceEnabled: false, builtInVoiceCharLimit: 0 },
-    { id: "Pro" as const, monthlyPriceUsd: 99, storageQuotaGb: 50, maxAgents: 20, maxDepartments: 10, monthlySandboxCap: 1000, builtInVoiceEnabled: true, builtInVoiceCharLimit: 50_000 },
-    { id: "Team" as const, monthlyPriceUsd: 249, storageQuotaGb: 100, maxAgents: 60, maxDepartments: 25, monthlySandboxCap: 5000, builtInVoiceEnabled: true, builtInVoiceCharLimit: 250_000 },
-  ];
-  if (!db) return defaults;
-  const rows = await db.select().from(platformPlans);
-  return rows.length > 0 ? rows : defaults;
+  if (!db) throw new Error("DATABASE_URL (MySQL) is required.");
+  return db.select().from(platformPlans);
 }
+
+async function probeMysql(): Promise<"healthy" | "error"> {
+  const db = getMysqlDb();
+  if (!db) return "error";
+  try {
+    await db.execute(sql`SELECT 1`);
+    return "healthy";
+  } catch {
+    return "error";
+  }
+}
+
+async function probeRedis(): Promise<"healthy" | "unreachable"> {
+  const conn = createRedisConnection();
+  try {
+    const pong = await Promise.race([
+      conn.ping(),
+      new Promise<string>((_, reject) => setTimeout(() => reject(new Error("timeout")), 2500)),
+    ]);
+    return pong === "PONG" ? "healthy" : "unreachable";
+  } catch {
+    return "unreachable";
+  } finally {
+    conn.disconnect();
+  }
+}
+
+async function probeDocker(): Promise<"docker" | "unavailable"> {
+  try {
+    await execFileAsync("docker", ["info", "--format", "{{.ServerVersion}}"], { timeout: 4000 });
+    return "docker";
+  } catch {
+    return "unavailable";
+  }
+}
+
+/** A bot is considered online if the pool wrote a heartbeat recently (the pool polls every 15s). */
+const BOT_HEARTBEAT_FRESH_MS = 2 * 60_000;
 
 export async function getAdminOverviewData() {
   const db = getMysqlDb();
-  const [plans, settings] = await Promise.all([getPlatformPlansRows(), getPlatformSettingsRow()]);
-  const priceMap = new Map(plans.map((p) => [p.id, p.monthlyPriceUsd]));
-
-  if (!db) {
-    return {
-      kpis: {
-        totalWorkspaces: 1,
-        totalUsers: 1,
-        mrrUsd: 249,
-        storageUsedGb: 38.4,
-        storageAllocatedGb: 100,
-        activeSandboxes: 0,
-        connectedDiscordBots: 1,
-        tokens24h: 0,
-        tokens30d: 0,
-      },
-      planBreakdown: { Free: 0, Pro: 0, Team: 1 },
-      systemHealth: { mysql: "fallback", redis: "standby", discordPool: "standby", docker: "local_fallback" },
-      settings,
-    };
-  }
+  if (!db) throw new Error("DATABASE_URL (MySQL) is required.");
+  const settings = await getPlatformSettingsRow();
 
   const [wsRows, userRows, sbxRows, discRows, logRows] = await Promise.all([
     db
@@ -103,6 +123,7 @@ export async function getAdminOverviewData() {
         id: workspaces.id,
         plan: workspaces.plan,
         status: workspaces.status,
+        planExpiresAt: workspaces.planExpiresAt,
         storageUsedGb: workspaces.storageUsedGb,
         storageQuotaGb: workspaces.storageQuotaGb,
         createdAt: workspaces.createdAt,
@@ -110,25 +131,56 @@ export async function getAdminOverviewData() {
       .from(workspaces),
     db.select({ id: users.id, status: users.status }).from(users),
     db.select({ id: sandboxRuns.id, status: sandboxRuns.status, mode: sandboxRuns.mode }).from(sandboxRuns),
-    db.select({ id: discordConnections.id, connected: discordConnections.connected }).from(discordConnections),
+    db
+      .select({
+        id: discordConnections.id,
+        connected: discordConnections.connected,
+        lastHeartbeatAt: discordConnections.lastHeartbeatAt,
+      })
+      .from(discordConnections),
     db
       .select({
         inputTokens: usageLogs.inputTokens,
         outputTokens: usageLogs.outputTokens,
         createdAt: usageLogs.createdAt,
       })
-      .from(usageLogs),
+      .from(usageLogs)
+      .where(gte(usageLogs.createdAt, new Date(Date.now() - 30 * 86_400_000))),
   ]);
+  const approvedPayments = await db
+    .select({
+      workspaceId: paymentRequests.workspaceId,
+      amountUsd: paymentRequests.amountUsd,
+      billingCycle: paymentRequests.billingCycle,
+      requestedPlan: paymentRequests.requestedPlan,
+      reviewedAt: paymentRequests.reviewedAt,
+    })
+    .from(paymentRequests)
+    .where(eq(paymentRequests.status, "approved"))
+    .orderBy(desc(paymentRequests.reviewedAt));
+  const latestPaymentByWs = new Map<string, (typeof approvedPayments)[number]>();
+  for (const p of approvedPayments) {
+    if (!latestPaymentByWs.has(p.workspaceId)) latestPaymentByWs.set(p.workspaceId, p);
+  }
 
   const planBreakdown = { Free: 0, Pro: 0, Team: 0 };
   let mrrUsd = 0;
   let storageUsedGb = 0;
   let storageAllocatedGb = 0;
 
+  const nowMs = Date.now();
   for (const w of wsRows) {
     planBreakdown[w.plan] += 1;
-    if (w.status === "active") {
-      mrrUsd += priceMap.get(w.plan) ?? 0;
+    // MRR = actually-paid subscriptions still inside their paid period, normalized to monthly.
+    const paid = latestPaymentByWs.get(w.id);
+    if (
+      paid &&
+      w.status === "active" &&
+      paid.requestedPlan === w.plan &&
+      w.planExpiresAt &&
+      w.planExpiresAt.getTime() > nowMs
+    ) {
+      mrrUsd += paid.billingCycle === "yearly" ? paid.amountUsd / 12 : paid.amountUsd;
     }
     storageUsedGb += w.storageUsedGb;
     storageAllocatedGb += w.storageQuotaGb;
@@ -148,7 +200,11 @@ export async function getAdminOverviewData() {
 
   const activeStatuses = new Set(["provisioning", "cloning", "running", "verifying", "cleaning_up"]);
   const activeSandboxes = sbxRows.filter((r) => activeStatuses.has(r.status)).length;
-  const connectedDiscordBots = discRows.filter((d) => d.connected).length;
+  const connectedDiscordBots = discRows.filter(
+    (d) => d.connected && d.lastHeartbeatAt && nowMs - d.lastHeartbeatAt.getTime() < BOT_HEARTBEAT_FRESH_MS
+  ).length;
+  const configuredDiscordBots = discRows.filter((d) => d.connected).length;
+  const [mysqlHealth, redisHealth, dockerHealth] = await Promise.all([probeMysql(), probeRedis(), probeDocker()]);
 
   return {
     kpis: {
@@ -159,15 +215,23 @@ export async function getAdminOverviewData() {
       storageAllocatedGb: Number(storageAllocatedGb.toFixed(2)),
       activeSandboxes,
       connectedDiscordBots,
+      configuredDiscordBots,
       tokens24h,
       tokens30d,
     },
     planBreakdown,
     systemHealth: {
-      mysql: "healthy",
-      redis: process.env.REDIS_URL ? "configured" : "local_fallback",
-      discordPool: connectedDiscordBots > 0 ? "active" : "standby",
-      docker: sbxRows.some((r) => r.mode === "docker") ? "docker" : "local_fallback",
+      mysql: mysqlHealth,
+      redis: redisHealth,
+      discordPool:
+        configuredDiscordBots === 0
+          ? "no_bots_configured"
+          : connectedDiscordBots === configuredDiscordBots
+          ? "active"
+          : connectedDiscordBots > 0
+          ? "degraded"
+          : "offline",
+      docker: dockerHealth,
     },
     settings,
   };
@@ -329,8 +393,8 @@ export async function listAdminInfrastructure() {
 
 export async function listAdminBilling() {
   const db = getMysqlDb();
+  if (!db) throw new Error("DATABASE_URL (MySQL) is required.");
   const plans = await getPlatformPlansRows();
-  if (!db) return { plans, invoices: [] };
 
   const [invRows, wsRows] = await Promise.all([
     db.select().from(workspaceInvoices).orderBy(desc(workspaceInvoices.createdAt)).limit(50),
@@ -344,7 +408,7 @@ export async function listAdminBilling() {
       id: inv.id,
       workspaceId: inv.workspaceId,
       workspaceName: wsMap.get(inv.workspaceId)?.name ?? inv.workspaceId,
-      plan: wsMap.get(inv.workspaceId)?.plan ?? "Team",
+      plan: inv.periodLabel.match(/^(Free|Pro|Team)\b/)?.[1] ?? null,
       periodLabel: inv.periodLabel,
       amountUsd: inv.amountUsd,
       storageGb: inv.storageGb,

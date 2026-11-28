@@ -3,6 +3,7 @@ import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { scanSkillSecurity } from "@/lib/server/skills";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const patchSkillSchema = z.object({
   name: z.string().min(2).max(160).optional(),
@@ -43,12 +44,17 @@ export async function PATCH(request: Request, context: { params: Promise<{ id: s
 
     return NextResponse.json({ ok: true, skill: updated });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }
 
 export async function DELETE(_request: Request, context: { params: Promise<{ id: string }> }) {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const { id } = await context.params;
   const tenant = withWorkspaceScope(session.workspaceId);
   await tenant.workspaceSkills.remove(id);

@@ -22,7 +22,7 @@ export default function HumanQuestionsPage() {
   const submitAnswer = (id: string, value?: string) => {
     const text = (value ?? drafts[id] ?? "").trim();
     if (!text) return;
-    answerQuestion(id, text);
+    void answerQuestion(id, text);
     setDrafts((prev) => ({ ...prev, [id]: "" }));
   };
 
@@ -71,7 +71,7 @@ export default function HumanQuestionsPage() {
                         </div>
                         <h3 className="mt-1 text-base font-bold">{q.question}</h3>
                         <p className="text-xs text-muted-foreground">
-                          Asked by <span className="font-medium text-foreground">{agent?.name}</span> ·{" "}
+                          Asked by <span className="font-medium text-foreground">{agent?.name ?? q.agentId}</span> ·{" "}
                           {formatRelativeTime(q.askedAt)}
                         </p>
                       </div>
@@ -135,7 +135,7 @@ export default function HumanQuestionsPage() {
                   <Badge variant="green">Answered</Badge>
                 </div>
                 <p className="mt-2 rounded-lg bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
-                  <span className="font-semibold">Your answer:</span> {q.answer}
+                  <span className="font-semibold">{q.answeredBy ? `Answer by ${q.answeredBy}:` : "Answer:"}</span> {q.answer}
                 </p>
               </Card>
             );

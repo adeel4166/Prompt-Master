@@ -43,7 +43,7 @@ export default function AlertsAndFeedPage() {
             Monitor stuck agents, near-limit token warnings, CI failures, and every live office action in real time.
           </p>
         </div>
-        <Badge variant="red">{alerts.filter((a) => !a.resolved).length} open alerts</Badge>
+        <Badge variant={alerts.some((a) => !a.resolved) ? "red" : "green"}>{alerts.filter((a) => !a.resolved).length} open alerts</Badge>
       </div>
 
       {/* Shared Search & Filters */}
@@ -85,6 +85,11 @@ export default function AlertsAndFeedPage() {
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
+            {filteredAlerts.length === 0 && (
+              <p className="rounded-xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
+                {alerts.length === 0 ? "No alerts have been raised for this workspace." : "No alerts match your filters."}
+              </p>
+            )}
             {filteredAlerts.map((al) => (
               <div
                 key={al.id}
@@ -121,7 +126,7 @@ export default function AlertsAndFeedPage() {
                     <span />
                   )}
                   {!al.resolved && (
-                    <Button size="sm" variant="outline" onClick={() => resolveAlert(al.id)} className="h-7 text-[11px]">
+                    <Button size="sm" variant="outline" onClick={() => void resolveAlert(al.id)} className="h-7 text-[11px]">
                       <CheckCircle2 className="h-3 w-3" /> Resolve
                     </Button>
                   )}
@@ -135,10 +140,15 @@ export default function AlertsAndFeedPage() {
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <Activity className="h-4 w-4 text-primary" /> Live Office Timeline ({filteredActivity.length})
+              <Activity className="h-4 w-4 text-primary" /> Audit & Activity Timeline ({filteredActivity.length})
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-2.5">
+            {filteredActivity.length === 0 && (
+              <p className="rounded-xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
+                {activity.length === 0 ? "No activity recorded yet." : "No events match your filters."}
+              </p>
+            )}
             {filteredActivity.map((item) => (
               <div key={item.id} className="flex items-start gap-3 rounded-xl border border-border p-3 text-xs">
                 <span

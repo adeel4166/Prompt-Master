@@ -29,7 +29,9 @@ interface DiscordMessageBody {
 }
 
 function getAppBaseUrl(): string {
-  return process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/, "") || "http://localhost:3000";
+  const url = process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/, "");
+  if (!url) throw new Error("NEXT_PUBLIC_APP_URL is not configured; cannot build dashboard links for Discord.");
+  return url;
 }
 
 function riskColor(risk: ApprovalRisk): number {
@@ -38,37 +40,50 @@ function riskColor(risk: ApprovalRisk): number {
   return 0x10b981;
 }
 
+type DiscordTarget = { token: string; channelId: string } | { skip: string } | { error: string };
+
+/**
+ * Resolves the workspace's own bot token (decrypted from `discord_connections`) and target channel.
+ * Never falls back to any process-level Discord token.
+ */
 async function resolveBotTokenAndChannel(
   workspaceId: string,
   channelKey: "approvalsChannelId" | "updatesChannelId" | "jarvisChannelId"
-): Promise<{ token: string; channelId: string } | null> {
+): Promise<DiscordTarget> {
   const tenant = withWorkspaceScope(workspaceId);
   const conn = await tenant.discordConnections.get();
-  if (!conn || !conn.connected) return null;
+  if (!conn || !conn.connected) return { skip: "Discord is not connected for this workspace." };
 
   const channelId = conn[channelKey];
-  if (!channelId) return null;
+  if (!channelId) return { skip: `No Discord channel configured for ${channelKey}.` };
+  if (!conn.encryptedBotToken) return { error: "Discord connection has no bot token stored." };
 
-  let token: string | null = null;
-  if (conn.encryptedBotToken) {
-    try {
-      token = decryptSecret(conn.encryptedBotToken, workspaceId);
-    } catch {
-      token = null;
-    }
+  try {
+    const token = decryptSecret(conn.encryptedBotToken, workspaceId).trim();
+    if (!token) return { error: "Stored Discord bot token is empty." };
+    return { token, channelId };
+  } catch (err) {
+    return { error: `Stored Discord bot token could not be decrypted: ${(err as Error).message}` };
   }
-  if (!token || token.length < 20 || token.startsWith("dev_")) return null;
+}
 
-  return { token, channelId };
+export interface DiscordDeliveryResult {
+  delivered: boolean;
+  skipped?: string;
+  error?: string;
 }
 
 async function postToDiscordChannel(
   workspaceId: string,
   channelKey: "approvalsChannelId" | "updatesChannelId" | "jarvisChannelId",
   body: DiscordMessageBody
-): Promise<{ delivered: boolean }> {
+): Promise<DiscordDeliveryResult> {
   const target = await resolveBotTokenAndChannel(workspaceId, channelKey);
-  if (!target) return { delivered: false };
+  if ("skip" in target) return { delivered: false, skipped: target.skip };
+  if ("error" in target) {
+    console.error(`[discord-notifier] workspace ${workspaceId.slice(0, 8)}: ${target.error}`);
+    return { delivered: false, error: target.error };
+  }
 
   try {
     const res = await fetch(`${DISCORD_API_BASE}/channels/${target.channelId}/messages`, {
@@ -78,10 +93,16 @@ async function postToDiscordChannel(
         "Content-Type": "application/json",
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
     });
-    return { delivered: res.ok };
-  } catch {
-    return { delivered: false };
+    if (res.ok) return { delivered: true };
+    const error = `Discord API HTTP ${res.status}: ${(await res.text().catch(() => "")).slice(0, 160)}`;
+    console.error(`[discord-notifier] workspace ${workspaceId.slice(0, 8)} channel ${target.channelId}: ${error}`);
+    return { delivered: false, error };
+  } catch (err) {
+    const error = `Discord request failed: ${(err as Error).message}`;
+    console.error(`[discord-notifier] workspace ${workspaceId.slice(0, 8)}: ${error}`);
+    return { delivered: false, error };
   }
 }
 
@@ -94,9 +115,9 @@ export async function notifyApprovalCreated(input: {
   why: string;
   prUrl?: string;
   evidenceCount: number;
-}): Promise<void> {
+}): Promise<DiscordDeliveryResult> {
   const dashboardUrl = `${getAppBaseUrl()}/app/approvals?highlight=${encodeURIComponent(input.approvalId)}`;
-  await postToDiscordChannel(input.workspaceId, "approvalsChannelId", {
+  return postToDiscordChannel(input.workspaceId, "approvalsChannelId", {
     embeds: [
       {
         title: `[${input.risk.toUpperCase()}] ${input.approvalId} — ${input.title}`,
@@ -167,8 +188,8 @@ export async function notifyTaskCompleted(input: {
   prNumber: number;
   prUrl: string;
   evidenceCount: number;
-}): Promise<void> {
-  await postToDiscordChannel(input.workspaceId, "updatesChannelId", {
+}): Promise<DiscordDeliveryResult> {
+  return postToDiscordChannel(input.workspaceId, "updatesChannelId", {
     embeds: [
       {
         title: `Sandbox Pipeline Ready: PR #${input.prNumber}`,
@@ -191,8 +212,8 @@ export async function notifyAgentAutoPaused(input: {
   denialsInLastHour: number;
   lastTool: string;
   reasonCode: string;
-}): Promise<void> {
-  await postToDiscordChannel(input.workspaceId, "updatesChannelId", {
+}): Promise<DiscordDeliveryResult> {
+  return postToDiscordChannel(input.workspaceId, "updatesChannelId", {
     embeds: [
       {
         title: `Firewall Auto-Pause: ${input.agentName}`,
@@ -214,9 +235,9 @@ export async function notifyHumanQuestionCreated(input: {
   agentName: string;
   question: string;
   context: string;
-}): Promise<void> {
+}): Promise<DiscordDeliveryResult> {
   const url = `${getAppBaseUrl()}/app/questions`;
-  await postToDiscordChannel(input.workspaceId, "updatesChannelId", {
+  return postToDiscordChannel(input.workspaceId, "updatesChannelId", {
     embeds: [
       {
         title: `Human Input Needed (${input.questionId})`,

@@ -21,7 +21,7 @@ import { useWorkspaceStore } from "@/lib/store";
 import { Badge, Button, Card, CardContent, CardHeader, CardTitle, Input, Progress, Select } from "@/components/ui/primitives";
 import { ChartFrame } from "@/components/ui/chart-frame";
 import { AgentAvatar } from "@/components/ui/status-ui";
-import { formatCurrency, formatTokens } from "@/lib/utils";
+import { formatCurrency, formatMetric, formatTokens, pct as safePct } from "@/lib/utils";
 import type { ModelId, AIAuthMethod } from "@/lib/types";
 
 const MODEL_COLORS: Record<ModelId, string> = {
@@ -41,6 +41,8 @@ export default function UsageAndCostsPage() {
   const departments = useWorkspaceStore((s) => s.departments);
   const agents = useWorkspaceStore((s) => s.agents);
   const usageHistory = useWorkspaceStore((s) => s.usageHistory);
+  const usageHistoryComplete = useWorkspaceStore((s) => s.usageHistoryComplete);
+  const usageTotals = useWorkspaceStore((s) => s.usageTotals);
   const updateCompanyBudgets = useWorkspaceStore((s) => s.updateCompanyBudgets);
   const updateDepartmentTokenLimit = useWorkspaceStore((s) => s.updateDepartmentTokenLimit);
   const updateAgentTokenLimit = useWorkspaceStore((s) => s.updateAgentTokenLimit);
@@ -49,29 +51,46 @@ export default function UsageAndCostsPage() {
   const [authFilter, setAuthFilter] = useState<AuthTelemetryFilter>("all");
   const [companyBudgetDraft, setCompanyBudgetDraft] = useState(String(company.monthlyBudgetUsd));
   const [companyTokenDraft, setCompanyTokenDraft] = useState(String(company.todayTokenLimit));
-  const [selectedDeptId, setSelectedDeptId] = useState(departments[0]?.id ?? "dept-eng");
-  const [deptCapDraft, setDeptCapDraft] = useState(String(departments[0]?.tokenLimit ?? 2_500_000));
-  const [selectedAgentId, setSelectedAgentId] = useState(agents[0]?.id ?? "ag-aria");
-  const [agentCapDraft, setAgentCapDraft] = useState(String(agents[0]?.tokenLimit ?? 750_000));
+  const [selectedDeptId, setSelectedDeptId] = useState(departments[0]?.id ?? "");
+  const [deptCapDraft, setDeptCapDraft] = useState(departments[0] ? String(departments[0].tokenLimit) : "");
+  const [selectedAgentId, setSelectedAgentId] = useState(agents[0]?.id ?? "");
+  const [agentCapDraft, setAgentCapDraft] = useState(agents[0] ? String(agents[0].tokenLimit) : "");
 
-  const slicedHistory = useMemo(() => usageHistory.slice(-range), [usageHistory, range]);
+  const slicedHistory = useMemo(() => {
+    const cutoff = new Date(Date.now() - range * 86_400_000).toISOString().slice(0, 10);
+    return usageHistory.filter((d) => d.date >= cutoff);
+  }, [usageHistory, range]);
+  const hasUsage = slicedHistory.length > 0;
+  // Accurate server totals cover the full 30-day window; use them for the 30d headline numbers.
+  const useServerTotals = range === 30 && usageTotals !== null && usageTotals.days >= 30;
 
   const totalTokensRange = useMemo(() => {
+    if (useServerTotals && usageTotals) {
+      if (authFilter === "api_key") return usageTotals.apiKeyTokens;
+      if (authFilter === "cli_oauth") return usageTotals.cliSubscriptionTokens;
+      return usageTotals.totalTokens;
+    }
     return slicedHistory.reduce((s, d) => {
-      if (authFilter === "api_key") return s + (d.byAuthMethod?.api_key ?? Math.round(d.tokens * 0.36));
-      if (authFilter === "cli_oauth") return s + (d.byAuthMethod?.cli_oauth ?? Math.round(d.tokens * 0.64));
+      if (authFilter === "api_key") return s + (d.byAuthMethod?.api_key ?? 0);
+      if (authFilter === "cli_oauth") return s + (d.byAuthMethod?.cli_oauth ?? 0);
       return s + d.tokens;
     }, 0);
-  }, [slicedHistory, authFilter]);
+  }, [slicedHistory, authFilter, useServerTotals, usageTotals]);
 
   const totalCostRange = useMemo(() => {
-    if (authFilter === "cli_oauth") return 0; // Flat subscription: $0 direct API meter
+    if (authFilter === "cli_oauth") return 0; // CLI subscription runs carry no metered API cost
+    if (useServerTotals && usageTotals) return usageTotals.apiKeyCostUsd;
     return slicedHistory.reduce((s, d) => s + d.costUsd, 0);
-  }, [slicedHistory, authFilter]);
+  }, [slicedHistory, authFilter, useServerTotals, usageTotals]);
 
-  const avgDailyCost = totalCostRange / Math.max(1, slicedHistory.length);
-  const monthEndForecast = authFilter === "cli_oauth" ? 0 : avgDailyCost * 30;
-  const avgCacheHit = Math.round(agents.reduce((s, a) => s + a.cacheHitRate, 0) / Math.max(1, agents.length));
+  // Linear projection from observed spend; only meaningful when the log window is complete.
+  const canProject = usageHistoryComplete || useServerTotals;
+  const monthEndForecast = authFilter === "cli_oauth" ? 0 : canProject ? (totalCostRange / range) * 30 : null;
+  const cacheRates = agents.map((a) => a.cacheHitRate).filter((v): v is number => v !== null);
+  const avgCacheHit = cacheRates.length > 0 ? Math.round(cacheRates.reduce((s, v) => s + v, 0) / cacheRates.length) : null;
+  const totalTokensAll = usageTotals ? usageTotals.apiKeyTokens + usageTotals.cliSubscriptionTokens : 0;
+  const cliShare = usageTotals && totalTokensAll > 0 ? safePct(usageTotals.cliSubscriptionTokens, totalTokensAll) : null;
+  const agentsNearCap = agents.filter((a) => a.tokensUsed !== null && a.tokenLimit > 0 && a.tokensUsed / a.tokenLimit >= 0.8);
 
   const filteredAgents = useMemo(() => {
     if (authFilter === "all") return agents;
@@ -87,35 +106,32 @@ export default function UsageAndCostsPage() {
       return {
         name: d.name,
         tokensM: Number((tokens / 1_000_000).toFixed(2)),
-        spentUsd: d.spentUsd,
+        spentUsd: d.spentUsd ?? 0,
       };
     });
   }, [departments, slicedHistory]);
 
   const modelChartData = useMemo(() => {
-    const sums: Record<ModelId, number> = {
-      "claude-sonnet-4": 0,
-      "claude-sonnet-4-6": 0,
-      "claude-opus-4": 0,
-      "gpt-4.1": 0,
-      "gpt-5-codex": 0,
-      "gemini-2.5-pro": 0,
-      "claude-haiku-3.5": 0,
-    };
+    const sums: Record<string, number> = {};
     slicedHistory.forEach((d) => {
-      (Object.keys(sums) as ModelId[]).forEach((m) => {
-        sums[m] += d.byModel[m] ?? 0;
+      Object.entries(d.byModel as Record<string, number>).forEach(([m, v]) => {
+        sums[m] = (sums[m] ?? 0) + (v ?? 0);
       });
     });
-    return (Object.keys(sums) as ModelId[]).map((m) => ({
-      name: m,
-      value: Math.round(sums[m] / 1_000_000),
-      color: MODEL_COLORS[m],
-    }));
+    const fallback = ["#64748b", "#a855f7", "#ec4899", "#14b8a6"];
+    return Object.keys(sums)
+      .filter((m) => sums[m] > 0)
+      .map((m, i) => ({
+        name: m,
+        tokens: sums[m],
+        value: sums[m],
+        color: MODEL_COLORS[m as ModelId] ?? fallback[i % fallback.length],
+      }));
   }, [slicedHistory]);
 
   const agentChartData = useMemo(() => {
-    return [...agents]
+    return agents
+      .filter((a): a is typeof a & { tokensUsed: number } => a.tokensUsed !== null && a.tokensUsed > 0)
       .sort((a, b) => b.tokensUsed - a.tokensUsed)
       .slice(0, 8)
       .map((a) => ({
@@ -216,12 +232,18 @@ export default function UsageAndCostsPage() {
         <div className="flex items-center gap-2.5">
           <ShieldCheck className="h-4 w-4 text-emerald-500 shrink-0" />
           <span className="text-muted-foreground">
-            <strong className="text-foreground">Dual-Auth Telemetry Isolation:</strong> 64% of prompt execution runs via official sandbox CLI subscriptions (Claude Code & Gemini CLI). Filtering allows CFOs to forecast direct API spend without distortion from flat subscription allowances.
+            <strong className="text-foreground">Dual-Auth Telemetry Isolation:</strong> CLI subscription runs and BYOK API-key runs are metered separately, so direct API spend can be forecast without distortion from flat subscription allowances.
           </span>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
-          <Badge variant="blue" className="text-[10px]">64% CLI Subscription</Badge>
-          <Badge variant="purple" className="text-[10px]">36% BYOK API Key</Badge>
+          {cliShare === null ? (
+            <Badge variant="outline" className="text-[10px]">No usage recorded in the last 30d</Badge>
+          ) : (
+            <>
+              <Badge variant="blue" className="text-[10px]">{cliShare}% CLI Subscription</Badge>
+              <Badge variant="purple" className="text-[10px]">{100 - cliShare}% BYOK API Key</Badge>
+            </>
+          )}
         </div>
       </div>
 
@@ -236,7 +258,7 @@ export default function UsageAndCostsPage() {
           <p className="mt-1 text-[11px] text-muted-foreground">
             Today: {formatTokens(company.todayTokens)} / {formatTokens(company.todayTokenLimit)}
           </p>
-          <Progress value={(company.todayTokens / company.todayTokenLimit) * 100} className="mt-2 h-1.5" />
+          <Progress value={safePct(company.todayTokens, company.todayTokenLimit)} className="mt-2 h-1.5" />
         </Card>
 
         <Card className="p-4">
@@ -255,14 +277,14 @@ export default function UsageAndCostsPage() {
             )}
           </p>
           <Progress
-            value={authFilter === "cli_oauth" ? 0 : (company.monthToDateUsd / company.monthlyBudgetUsd) * 100}
+            value={authFilter === "cli_oauth" ? 0 : safePct(company.monthToDateUsd, company.monthlyBudgetUsd)}
             className="mt-2 h-1.5"
           />
         </Card>
 
         <Card className="p-4">
           <div className="flex items-center justify-between text-xs text-muted-foreground">
-            <span>Month-End Forecast</span>
+            <span>30-Day Projection</span>
             <TrendingUp className="h-4 w-4 text-amber-500" />
           </div>
           <p className="mt-1.5 text-2xl font-bold">{formatCurrency(monthEndForecast)}</p>
@@ -271,6 +293,8 @@ export default function UsageAndCostsPage() {
               <span className="text-emerald-600 dark:text-emerald-400 font-medium">
                 Zero direct API billing risk from subscription tasks
               </span>
+            ) : monthEndForecast === null ? (
+              <span>Not enough complete usage data to project</span>
             ) : monthEndForecast <= company.monthlyBudgetUsd ? (
               <span className="text-emerald-600 dark:text-emerald-400">
                 On track · {formatCurrency(company.monthlyBudgetUsd - monthEndForecast)} under cap
@@ -288,43 +312,45 @@ export default function UsageAndCostsPage() {
             <span>Avg Prompt Cache Hit</span>
             <Sparkles className="h-4 w-4 text-violet-500" />
           </div>
-          <p className="mt-1.5 text-2xl font-bold">{avgCacheHit}%</p>
-          <p className="mt-1 text-[11px] text-emerald-600 dark:text-emerald-400">Est. ~$184/mo saved via caching</p>
+          <p className="mt-1.5 text-2xl font-bold">{formatMetric(avgCacheHit, "%")}</p>
+          <p className="mt-1 text-[11px] text-muted-foreground">
+            {avgCacheHit === null ? "No agent usage recorded today" : `Averaged across ${cacheRates.length} agent(s) with usage today`}
+          </p>
         </Card>
       </div>
 
-      {/* Anomaly Alerts */}
-      <Card className="border-amber-500/35 bg-amber-500/[0.04]">
-        <CardHeader className="pb-2">
-          <CardTitle className="flex items-center gap-2 text-amber-700 dark:text-amber-300">
-            <AlertTriangle className="h-4 w-4" /> FinOps Anomaly Alerts (2)
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="grid grid-cols-1 gap-3 md:grid-cols-2 text-xs">
-          <div className="flex items-start justify-between gap-3 rounded-xl border border-amber-500/25 bg-card p-3.5">
-            <div>
-              <p className="font-semibold">QA Token Velocity +52% vs 7-day baseline</p>
-              <p className="mt-1 text-muted-foreground">
-                Tessa Park consumed 185K tokens retrying checkout.spec.ts (48% cache hit). Approving Training TRN-201 saves ~$6.40/day.
-              </p>
-            </div>
-            <Link href="/app/training" className="shrink-0 font-semibold text-primary hover:underline">
-              Fix →
-            </Link>
-          </div>
-          <div className="flex items-start justify-between gap-3 rounded-xl border border-amber-500/25 bg-card p-3.5">
-            <div>
-              <p className="font-semibold">Mateo Silva crossed 80% warning threshold</p>
-              <p className="mt-1 text-muted-foreground">
-                Currently at 325K / 380K daily tokens (85.5%). Auto-pause will trigger at 100% unless cap is adjusted.
-              </p>
-            </div>
-            <Link href="/app/agents/ag-mateo" className="shrink-0 font-semibold text-primary hover:underline">
-              Inspect →
-            </Link>
-          </div>
-        </CardContent>
-      </Card>
+      {/* Budget threshold alerts (derived from live per-agent usage) */}
+      {agentsNearCap.length > 0 && (
+        <Card className="border-amber-500/35 bg-amber-500/[0.04]">
+          <CardHeader className="pb-2">
+            <CardTitle className="flex items-center gap-2 text-amber-700 dark:text-amber-300">
+              <AlertTriangle className="h-4 w-4" /> Agents Above 80% of Daily Token Limit ({agentsNearCap.length})
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="grid grid-cols-1 gap-3 md:grid-cols-2 text-xs">
+            {agentsNearCap.map((a) => (
+              <div key={a.id} className="flex items-start justify-between gap-3 rounded-xl border border-amber-500/25 bg-card p-3.5">
+                <div>
+                  <p className="font-semibold">{a.name} crossed the 80% warning threshold</p>
+                  <p className="mt-1 text-muted-foreground">
+                    {formatTokens(a.tokensUsed)} / {formatTokens(a.tokenLimit)} daily tokens ({safePct(a.tokensUsed, a.tokenLimit)}%). Auto-pause triggers at 100% unless the cap is adjusted.
+                  </p>
+                </div>
+                <Link href={`/app/agents/${a.id}`} className="shrink-0 font-semibold text-primary hover:underline">
+                  Inspect →
+                </Link>
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      {!usageHistoryComplete && hasUsage && (
+        <p className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-[11px] text-muted-foreground">
+          Charts below are built from the most recent 100 usage events only; older days in the selected range may be missing.
+          {useServerTotals ? " Headline 30-day totals above use complete server aggregates." : ""}
+        </p>
+      )}
 
       {/* Charts Grid */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
@@ -333,6 +359,9 @@ export default function UsageAndCostsPage() {
             <CardTitle>Token Burn & Daily Cost Over Time ({range}d)</CardTitle>
           </CardHeader>
           <CardContent>
+            {!hasUsage ? (
+              <div className="flex h-64 items-center justify-center rounded-xl border border-dashed border-border text-xs text-muted-foreground">No usage recorded in this range yet.</div>
+            ) : (
             <ChartFrame className="h-64 w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={timeSeriesData}>
@@ -350,6 +379,7 @@ export default function UsageAndCostsPage() {
                 </AreaChart>
               </ResponsiveContainer>
             </ChartFrame>
+            )}
           </CardContent>
         </Card>
 
@@ -358,6 +388,9 @@ export default function UsageAndCostsPage() {
             <CardTitle>Tokens by Department ({range}d, Millions)</CardTitle>
           </CardHeader>
           <CardContent>
+            {!hasUsage || deptChartData.length === 0 ? (
+              <div className="flex h-64 items-center justify-center rounded-xl border border-dashed border-border text-xs text-muted-foreground">No usage recorded in this range yet.</div>
+            ) : (
             <ChartFrame className="h-64 w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={deptChartData}>
@@ -369,6 +402,7 @@ export default function UsageAndCostsPage() {
                 </BarChart>
               </ResponsiveContainer>
             </ChartFrame>
+            )}
           </CardContent>
         </Card>
 
@@ -377,6 +411,9 @@ export default function UsageAndCostsPage() {
             <CardTitle>Today&apos;s Token Usage by Agent (Top 8, Thousands)</CardTitle>
           </CardHeader>
           <CardContent>
+            {agentChartData.length === 0 ? (
+              <div className="flex h-64 items-center justify-center rounded-xl border border-dashed border-border text-xs text-muted-foreground">No per-agent usage reported for today.</div>
+            ) : (
             <ChartFrame className="h-64 w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={agentChartData} layout="vertical">
@@ -388,6 +425,7 @@ export default function UsageAndCostsPage() {
                 </BarChart>
               </ResponsiveContainer>
             </ChartFrame>
+            )}
           </CardContent>
         </Card>
 
@@ -396,6 +434,10 @@ export default function UsageAndCostsPage() {
             <CardTitle>Token Share by Model ({range}d)</CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col sm:flex-row items-center gap-4">
+            {modelChartData.length === 0 ? (
+              <div className="flex h-56 w-full items-center justify-center rounded-xl border border-dashed border-border text-xs text-muted-foreground">No model usage recorded in this range yet.</div>
+            ) : (
+            <>
             <ChartFrame className="h-56 w-56 shrink-0">
               <ResponsiveContainer width="100%" height="100%">
                 <PieChart>
@@ -415,10 +457,12 @@ export default function UsageAndCostsPage() {
                     <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: m.color }} />
                     {m.name}
                   </span>
-                  <span className="font-semibold">{m.value}M tok</span>
+                  <span className="font-semibold">{formatTokens(m.tokens)} tok</span>
                 </div>
               ))}
             </div>
+            </>
+            )}
           </CardContent>
         </Card>
       </div>
@@ -441,7 +485,10 @@ export default function UsageAndCostsPage() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              updateCompanyBudgets(Number(companyBudgetDraft) || 1200, Number(companyTokenDraft) || 5_000_000);
+              const usd = Number(companyBudgetDraft);
+              const tok = Number(companyTokenDraft);
+              if (!usd || !tok) return;
+              void updateCompanyBudgets(usd, tok);
             }}
             className="rounded-xl border border-border p-4 space-y-3"
           >
@@ -467,7 +514,9 @@ export default function UsageAndCostsPage() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              updateDepartmentTokenLimit(selectedDeptId, Number(deptCapDraft) || 1_000_000);
+              const cap = Number(deptCapDraft);
+              if (!selectedDeptId || !cap) return;
+              void updateDepartmentTokenLimit(selectedDeptId, cap);
             }}
             className="rounded-xl border border-border p-4 space-y-3"
           >
@@ -500,7 +549,7 @@ export default function UsageAndCostsPage() {
               </label>
               <Input id="dept-tok-edit" type="number" min={100000} step={50000} value={deptCapDraft} onChange={(e) => setDeptCapDraft(e.target.value)} />
             </div>
-            <Button type="submit" size="sm" className="w-full">
+            <Button type="submit" size="sm" className="w-full" disabled={departments.length === 0}>
               Update Department Limit
             </Button>
           </form>
@@ -509,7 +558,9 @@ export default function UsageAndCostsPage() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              updateAgentTokenLimit(selectedAgentId, Number(agentCapDraft) || 400_000);
+              const cap = Number(agentCapDraft);
+              if (!selectedAgentId || !cap) return;
+              void updateAgentTokenLimit(selectedAgentId, cap);
             }}
             className="rounded-xl border border-border p-4 space-y-3"
           >
@@ -542,7 +593,7 @@ export default function UsageAndCostsPage() {
               </label>
               <Input id="ag-tok-edit" type="number" min={50000} step={25000} value={agentCapDraft} onChange={(e) => setAgentCapDraft(e.target.value)} />
             </div>
-            <Button type="submit" size="sm" className="w-full">
+            <Button type="submit" size="sm" className="w-full" disabled={agents.length === 0}>
               Update Agent Limit
             </Button>
           </form>
@@ -577,9 +628,17 @@ export default function UsageAndCostsPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
+              {filteredAgents.length === 0 && (
+                <tr>
+                  <td colSpan={8} className="px-4 py-8 text-center text-muted-foreground">
+                    No agents yet. Hire agents from the Create page to see efficiency metrics.
+                  </td>
+                </tr>
+              )}
               {filteredAgents.map((a) => {
-                const tokPerTask = a.tasksCompleted > 0 ? Math.round(a.tokensUsed / a.tasksCompleted) : 0;
-                const pct = Math.round((a.tokensUsed / a.tokenLimit) * 100);
+                const tokPerTask =
+                  a.tasksCompleted && a.tokensUsed !== null ? Math.round(a.tokensUsed / a.tasksCompleted) : null;
+                const pct = safePct(a.tokensUsed, a.tokenLimit);
                 return (
                   <tr key={a.id} className="hover:bg-accent/30">
                     <td className="px-4 py-3">
@@ -607,13 +666,17 @@ export default function UsageAndCostsPage() {
                           : "Auto Routed"}
                       </Badge>
                     </td>
-                    <td className="px-4 py-3">{a.runtimeHours.toFixed(1)}h</td>
-                    <td className="px-4 py-3 font-medium">{a.tasksCompleted}</td>
+                    <td className="px-4 py-3">{formatMetric(a.runtimeHours, "h", 1)}</td>
+                    <td className="px-4 py-3 font-medium">{formatMetric(a.tasksCompleted)}</td>
                     <td className="px-4 py-3">{formatTokens(tokPerTask)}</td>
                     <td className="px-4 py-3">
-                      <Badge variant={a.cacheHitRate >= 70 ? "green" : a.cacheHitRate >= 55 ? "yellow" : "red"}>
-                        {a.cacheHitRate}%
-                      </Badge>
+                      {a.cacheHitRate === null ? (
+                        <span className="text-muted-foreground">—</span>
+                      ) : (
+                        <Badge variant={a.cacheHitRate >= 70 ? "green" : a.cacheHitRate >= 55 ? "yellow" : "red"}>
+                          {a.cacheHitRate}%
+                        </Badge>
+                      )}
                     </td>
                     <td className="px-4 py-3 w-48">
                       <div className="flex justify-between text-[11px] mb-1">

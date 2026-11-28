@@ -4,6 +4,7 @@ import { requireSession } from "@/lib/server/auth";
 import { decryptSecret } from "@/lib/server/crypto";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
 import { PRODUCT_NAME } from "@/lib/config";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const pingSchema = z.object({
   channelId: z.string().min(5),
@@ -22,9 +23,13 @@ export async function POST(request: Request) {
     const tenant = withWorkspaceScope(session.workspaceId);
     const [ws, existing] = await Promise.all([tenant.workspace.get(), tenant.discordConnections.get()]);
 
-    let token = parsed.data.botToken?.trim() || "";
+    let token = parsed.data.botToken?.trim().replace(/^Bot\s+/i, "") || "";
     if (!token && existing?.encryptedBotToken) {
-      token = decryptSecret(existing.encryptedBotToken, session.workspaceId);
+      try {
+        token = decryptSecret(existing.encryptedBotToken, session.workspaceId);
+      } catch {
+        return NextResponse.json({ error: "Stored Discord bot token could not be decrypted." }, { status: 400 });
+      }
     }
     if (!token) {
       return NextResponse.json({ error: "No Discord Bot Token saved or provided." }, { status: 400 });
@@ -36,6 +41,7 @@ export async function POST(request: Request) {
         Authorization: `Bot ${token}`,
         "Content-Type": "application/json",
       },
+      signal: AbortSignal.timeout(10_000),
       body: JSON.stringify({
         embeds: [
           {
@@ -63,8 +69,8 @@ export async function POST(request: Request) {
       target: parsed.data.channelId,
     });
 
-    return NextResponse.json({ ok: true, message: "Test embed delivered to Discord!" });
+    return NextResponse.json({ ok: true, message: "Test embed delivered to Discord." });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

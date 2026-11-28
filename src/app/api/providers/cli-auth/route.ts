@@ -1,130 +1,35 @@
-import { execFile, spawn } from "child_process";
-import fs from "fs";
+import { spawn } from "child_process";
 import os from "os";
-import path from "path";
-import { promisify } from "util";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { computeCliBinaryHash, encryptCliSessionMetadata } from "@/lib/server/crypto";
+import {
+  HOST_CLI_AUTH_DISABLED_MESSAGE,
+  buildCliChildEnv,
+  detectCliBinary,
+  getCliSpec,
+  hostCliAuthAllowed,
+  readHostCliSessionInfo,
+  verifyHostCliSession,
+} from "@/lib/server/provider-verify";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
-
-const execFileAsync = promisify(execFile);
+import { errorResponse } from "@/lib/server/http-errors";
 
 const cliAuthSchema = z.object({
   provider: z.enum(["anthropic", "openai", "google"]),
   action: z.enum(["check", "start_login", "verify"]),
 });
 
-interface CliSpec {
-  binary: string;
-  installCmd: string;
-  loginArgs: string[];
-  loginCmdDisplay: string;
-  credPaths: string[];
-  defaultPlan: string;
-}
-
-function getCliSpec(provider: "anthropic" | "openai" | "google"): CliSpec {
-  const home = os.homedir();
-  if (provider === "anthropic") {
-    return {
-      binary: "claude",
-      installCmd: "npm install -g @anthropic-ai/claude-code",
-      loginArgs: ["login"],
-      loginCmdDisplay: "claude login",
-      credPaths: [
-        path.join(home, ".claude", ".credentials.json"),
-        path.join(home, ".claude.json"),
-      ],
-      defaultPlan: "Claude Code CLI Subscription",
-    };
-  }
-  if (provider === "openai") {
-    return {
-      binary: "codex",
-      installCmd: "npm install -g @openai/codex",
-      loginArgs: ["login", "--device-auth"],
-      loginCmdDisplay: "codex login --device-auth",
-      credPaths: [
-        path.join(home, ".codex", "auth.json"),
-        path.join(home, ".config", "codex", "auth.json"),
-      ],
-      defaultPlan: "OpenAI Codex CLI Subscription",
-    };
-  }
-  return {
-    binary: "gemini",
-    installCmd: "npm install -g @google/gemini-cli",
-    loginArgs: [],
-    loginCmdDisplay: "gemini",
-    credPaths: [
-      path.join(home, ".gemini", "oauth_creds.json"),
-      path.join(home, ".gemini", "google_accounts.json"),
-      path.join(home, ".config", "gemini", "oauth_creds.json"),
-    ],
-    defaultPlan: "Google Gemini CLI Subscription",
-  };
-}
-
-async function detectCliStatus(spec: CliSpec) {
-  const isWin = process.platform === "win32";
-  let binaryPath: string | null = null;
-  let version: string | null = null;
-
-  try {
-    const { stdout } = await execFileAsync(isWin ? "where" : "which", [spec.binary], {
-      timeout: 3000,
-    });
-    binaryPath = stdout.split(/\r?\n/)[0]?.trim() || null;
-  } catch {
-    binaryPath = null;
-  }
-
-  if (binaryPath) {
-    try {
-      const { stdout } = await execFileAsync(spec.binary, ["--version"], {
-        timeout: 4000,
-        shell: isWin,
-      });
-      version = stdout.trim().split(/\r?\n/)[0] || "installed";
-    } catch {
-      version = "installed";
-    }
-  }
-
-  const foundCredPath = spec.credPaths.find((p) => {
-    try {
-      return fs.existsSync(p) && fs.statSync(p).size > 2;
-    } catch {
-      return false;
-    }
-  });
-
-  // Try to read the actual logged-in CLI account email from local credential metadata (e.g. ~/.gemini/google_accounts.json)
-  let detectedAccountEmail: string | null = null;
-  try {
-    const accountsFile = path.join(os.homedir(), ".gemini", "google_accounts.json");
-    if (spec.binary === "gemini" && fs.existsSync(accountsFile)) {
-      const parsed = JSON.parse(fs.readFileSync(accountsFile, "utf8")) as { active?: string };
-      if (parsed?.active) detectedAccountEmail = parsed.active;
-    }
-  } catch {
-    // ignore
-  }
-
-  return {
-    installed: Boolean(binaryPath),
-    binaryPath,
-    version,
-    authenticated: Boolean(foundCredPath),
-    credDetected: Boolean(foundCredPath),
-    detectedAccountEmail,
-    installCmd: spec.installCmd,
-    loginCmdDisplay: spec.loginCmdDisplay,
-  };
-}
-
+/**
+ * CLI subscription login.
+ *
+ * SECURITY: the claude / codex / gemini CLIs keep their OAuth login in the HOME directory of the OS
+ * user running this server. On a shared host that is the operator's own account, so a tenant must
+ * never be linked to it implicitly. Unless ALLOW_HOST_CLI_AUTH=true is set, this route:
+ *  - `check`: reports only whether the binary is installed (never the host login state / email),
+ *  - `start_login` / `verify`: refuse with 403.
+ */
 export async function POST(request: Request) {
   try {
     const session = await requireSession();
@@ -136,10 +41,34 @@ export async function POST(request: Request) {
 
     const { provider, action } = parsed.data;
     const spec = getCliSpec(provider);
-    const status = await detectCliStatus(spec);
+    const allowed = hostCliAuthAllowed();
+    const binary = await detectCliBinary(spec);
+    const hostInfo = allowed ? readHostCliSessionInfo(spec) : null;
+
+    const status = {
+      installed: binary.installed,
+      binaryPath: binary.binaryPath,
+      version: binary.version,
+      hostCliAuthAllowed: allowed,
+      // Credential files present on the host — only disclosed when the operator opted in.
+      authenticated: Boolean(hostInfo?.credentialsPresent),
+      credDetected: Boolean(hostInfo?.credentialsPresent),
+      detectedAccountEmail: hostInfo?.accountEmail ?? null,
+      installCmd: spec.installCmd,
+      loginCmdDisplay: spec.loginCmdDisplay,
+    };
 
     if (action === "check") {
-      return NextResponse.json({ ok: true, provider, ...status });
+      return NextResponse.json({
+        ok: true,
+        provider,
+        ...status,
+        ...(allowed ? {} : { notice: HOST_CLI_AUTH_DISABLED_MESSAGE }),
+      });
+    }
+
+    if (!allowed) {
+      return NextResponse.json({ ok: false, provider, ...status, error: HOST_CLI_AUTH_DISABLED_MESSAGE }, { status: 403 });
     }
 
     if (!status.installed) {
@@ -148,7 +77,7 @@ export async function POST(request: Request) {
           ok: false,
           provider,
           ...status,
-          terminalOutput: `Command '${spec.binary}' not found on this server/sandbox.\nInstall it first with:\n  ${spec.installCmd}`,
+          terminalOutput: `Command '${spec.binary}' not found on this server.\nInstall it first with:\n  ${spec.installCmd}`,
           error: `${spec.binary} CLI is not installed on this machine. Run "${spec.installCmd}" first.`,
         },
         { status: 400 }
@@ -156,39 +85,24 @@ export async function POST(request: Request) {
     }
 
     if (action === "start_login") {
-      // On Windows, interactive CLIs (claude, codex, gemini) require a real interactive TTY console
-      // so OAuth menus, /auth, and browser redirects work cleanly. Launch a real terminal window!
       if (process.platform === "win32") {
-        const winCmd =
-          provider === "google"
-            ? "set GOOGLE_GENAI_USE_GCA=true && set GEMINI_CLI_TRUST_WORKSPACE=true && gemini"
-            : spec.loginCmdDisplay;
-        try {
-          const child = spawn("cmd.exe", ["/c", "start", `Prompt Master - ${spec.binary.toUpperCase()} Login`, "cmd.exe", "/k", winCmd], {
-            detached: true,
-            stdio: "ignore",
-          });
-          child.unref();
-        } catch {
-          // ignore
-        }
-        return NextResponse.json({
-          ok: true,
-          provider,
-          ...status,
-          terminalOutput: status.authenticated
-            ? `Opened interactive ${spec.binary} terminal window on your desktop.\nAlready signed in${status.detectedAccountEmail ? ` as ${status.detectedAccountEmail}` : ""}. Type /auth inside the terminal to switch accounts, or click "Verify & Link" below to connect now.`
-            : `Opened interactive ${spec.binary} terminal window on your desktop.\nComplete login in the terminal/browser window, then click "Re-check" → "Verify & Link" below.`,
-          authUrl: null,
-          deviceCode: null,
-        });
+        return NextResponse.json(
+          {
+            ok: false,
+            provider,
+            ...status,
+            error: `Run "${spec.loginCmdDisplay}" in a terminal on the server, then click Verify.`,
+          },
+          { status: 400 }
+        );
       }
 
-      // Linux / macOS non-Windows fallback: spawn with piped stdin
-      const output = await new Promise<{ text: string; authUrl: string | null; deviceCode: string | null }>((resolve) => {
+      // Start the real login command and capture its first output (auth URL / device code).
+      const output = await new Promise<{ text: string; authUrl: string | null; deviceCode: string | null; exitCode: number | null; spawnError: string | null }>((resolve) => {
         let collected = "";
         let done = false;
-        let confirmedPrompt = false;
+        let exitCode: number | null = null;
+        let spawnError: string | null = null;
         const finish = () => {
           if (done) return;
           done = true;
@@ -198,85 +112,102 @@ export async function POST(request: Request) {
           );
           const codeMatch = clean.match(/\b([A-Z0-9]{4}-[A-Z0-9]{4,5})\b/);
           resolve({
-            text:
-              clean ||
-              `Launched '${spec.loginCmdDisplay}'. Complete sign-in in your browser, then click "Re-check" → "Verify & Link".`,
+            text: clean,
             authUrl: urlMatch ? urlMatch[0] : null,
             deviceCode: codeMatch ? codeMatch[1] : null,
+            exitCode,
+            spawnError,
           });
         };
 
         try {
           const child = spawn(spec.binary, spec.loginArgs, {
             stdio: ["pipe", "pipe", "pipe"],
-            env: {
-              ...process.env,
-              ...(provider === "google"
-                ? { GOOGLE_GENAI_USE_GCA: "true", GEMINI_CLI_TRUST_WORKSPACE: "true" }
-                : {}),
-            },
+            cwd: os.tmpdir(),
+            env: buildCliChildEnv(provider === "google" ? { GOOGLE_GENAI_USE_GCA: "true" } : {}),
           });
-
-          const onChunk = (d: Buffer) => {
+          child.stdout?.on("data", (d: Buffer) => {
             collected += d.toString("utf8");
-            if (!confirmedPrompt && /\[Y\/n\]|continue\?/i.test(collected)) {
-              confirmedPrompt = true;
-              try {
-                child.stdin?.write("y\n");
-              } catch {}
-            }
-          };
-
-          child.stdout?.on("data", onChunk);
-          child.stderr?.on("data", onChunk);
-          child.on("close", finish);
-          child.on("error", finish);
-          setTimeout(finish, 4500);
+          });
+          child.stderr?.on("data", (d: Buffer) => {
+            collected += d.toString("utf8");
+          });
+          child.on("close", (code) => {
+            exitCode = code;
+            finish();
+          });
+          child.on("error", (err) => {
+            spawnError = err.message;
+            finish();
+          });
+          setTimeout(finish, 6000);
           setTimeout(() => {
             try {
               child.kill();
             } catch {}
-          }, 120_000);
-        } catch {
+          }, 600_000);
+        } catch (err) {
+          spawnError = (err as Error).message;
           finish();
         }
       });
+
+      if (output.spawnError) {
+        return NextResponse.json(
+          { ok: false, provider, ...status, error: `Failed to start ${spec.loginCmdDisplay}: ${output.spawnError}` },
+          { status: 500 }
+        );
+      }
+      if (!output.authUrl && !output.deviceCode && output.exitCode !== null && output.exitCode !== 0) {
+        return NextResponse.json(
+          {
+            ok: false,
+            provider,
+            ...status,
+            terminalOutput: output.text,
+            error: `${spec.loginCmdDisplay} exited with code ${output.exitCode}.`,
+          },
+          { status: 400 }
+        );
+      }
 
       return NextResponse.json({
         ok: true,
         provider,
         ...status,
-        terminalOutput: output.text,
+        terminalOutput: output.text || `${spec.loginCmdDisplay} is running but has not printed a login URL yet.`,
         authUrl: output.authUrl,
         deviceCode: output.deviceCode,
       });
     }
 
-    // action === "verify"
-    if (!status.authenticated) {
+    // action === "verify": prove the CLI session works by running the real binary.
+    if (!hostInfo?.credentialsPresent) {
       return NextResponse.json(
         {
           ok: false,
           provider,
           ...status,
-          error: `No active ${spec.binary} CLI credentials detected on this server yet. Run "${spec.loginCmdDisplay}" in your terminal and sign in, then click Verify again.`,
+          error: `No ${spec.binary} CLI credentials found on this server. Run "${spec.loginCmdDisplay}" and sign in, then verify again.`,
         },
         { status: 400 }
       );
     }
 
+    const check = await verifyHostCliSession(spec);
+    if (!check.ok) {
+      return NextResponse.json({ ok: false, provider, ...status, error: check.error }, { status: 400 });
+    }
+
     const tenant = withWorkspaceScope(session.workspaceId);
-    const expiresAt = new Date(Date.now() + 90 * 86_400_000);
-    const cliHash = computeCliBinaryHash(provider, spec.binary);
-    const resolvedEmail = status.detectedAccountEmail || session.email;
     const encryptedSecret = encryptCliSessionMetadata(
       {
         session_id: `cli-${provider}-${Date.now()}`,
-        account_email: resolvedEmail,
-        expires_at: expiresAt.toISOString(),
-        cli_binary_hash: cliHash,
+        account_email: hostInfo.accountEmail ?? "",
+        expires_at: "",
+        cli_binary_hash: computeCliBinaryHash(provider, spec.binary),
         provider,
-        subscription_plan: spec.defaultPlan,
+        subscription_plan: hostInfo.subscriptionPlan ?? undefined,
       },
       session.workspaceId
     );
@@ -285,24 +216,25 @@ export async function POST(request: Request) {
       provider,
       authMethod: "cli_oauth",
       encryptedSecret,
-      maskedPreview: `${spec.binary} (${status.version || "verified"})`,
-      accountEmail: resolvedEmail,
-      subscriptionPlan: spec.defaultPlan,
+      maskedPreview: `${spec.binary}${binary.version ? ` (${binary.version})` : ""}`.slice(0, 120),
+      accountEmail: hostInfo.accountEmail,
+      subscriptionPlan: hostInfo.subscriptionPlan,
       cliSessionStatus: "connected",
-      expiresAt,
+      expiresAt: null,
     });
 
     await tenant.auditLogs.insert({
       actor: session.name,
       action: "CLI_OAUTH_SESSION_VERIFIED",
       target: `${provider} (${spec.binary})`,
-      metadata: { binaryPath: status.binaryPath, version: status.version },
+      metadata: { binaryPath: binary.binaryPath, version: binary.version, hostCliAuth: true },
     });
 
     return NextResponse.json({
       ok: true,
       provider,
       ...status,
+      terminalOutput: check.output,
       connection: {
         id: saved.id,
         providerId: saved.provider,
@@ -313,6 +245,6 @@ export async function POST(request: Request) {
       },
     });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

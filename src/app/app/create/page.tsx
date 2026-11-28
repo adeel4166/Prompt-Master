@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Bot, Building2, CheckCircle2, ArrowRight, ArrowLeft } from "lucide-react";
 import { useWorkspaceStore } from "@/lib/store";
@@ -25,6 +26,9 @@ export default function CreateWizardPage() {
   const skills = useWorkspaceStore((s) => s.skills);
   const createAgent = useWorkspaceStore((s) => s.createAgent);
   const createDepartment = useWorkspaceStore((s) => s.createDepartment);
+  const pushToast = useWorkspaceStore((s) => s.pushToast);
+  const refreshWorkspaceLive = useWorkspaceStore((s) => s.refreshWorkspaceLive);
+  const [submitting, setSubmitting] = useState(false);
 
   const [mode, setMode] = useState<"agent" | "department">("agent");
   const [step, setStep] = useState<1 | 2 | 3>(1);
@@ -32,13 +36,15 @@ export default function CreateWizardPage() {
   // Agent form state
   const [name, setName] = useState("");
   const [role, setRole] = useState("");
-  const [departmentId, setDepartmentId] = useState(departments[0]?.id ?? "dept-eng");
+  const [departmentIdChoice, setDepartmentId] = useState("");
+  // Departments arrive from the server after hydration; default to the first one once loaded.
+  const departmentId = departmentIdChoice || departments[0]?.id || "";
   const [level, setLevel] = useState<AgentLevel>("Senior");
   const [purpose, setPurpose] = useState("");
   const [job, setJob] = useState("");
   const [kpisText, setKpisText] = useState("Zero TypeScript or lint errors\n>= 90% test coverage on touched modules");
   const [boundariesText, setBoundariesText] = useState("Never merge directly to main\nNever deploy to production without Red 2FA approval");
-  const [model, setModel] = useState<ModelId>("claude-sonnet-4");
+  const [model, setModel] = useState<ModelId>("claude-sonnet-4-6");
   const [credentialSource, setCredentialSource] = useState<CredentialSource>("auto");
   const [tokenLimit, setTokenLimit] = useState("450000");
   const [tools, setTools] = useState<string[]>(["GitHub", "Terminal"]);
@@ -54,42 +60,97 @@ export default function CreateWizardPage() {
     setTools((prev) => (prev.includes(tool) ? prev.filter((t) => t !== tool) : [...prev, tool]));
   };
 
-  const handleHireAgent = () => {
-    const id = createAgent({
-      name: name.trim() || "Nova Agent",
-      role: role.trim() || "Software Engineer",
-      departmentId,
-      model,
-      credentialSource,
-      level,
-      tokenLimit: Number(tokenLimit) || 450_000,
-      tools,
-      brief: {
-        purpose: purpose.trim() || "Accelerate engineering delivery cleanly.",
-        job: job.trim() || "Write tested, well-typed code and open clean PRs.",
-        kpis: kpisText
-          .split("\n")
-          .map((s) => s.trim())
-          .filter(Boolean),
-        boundaries: boundariesText
-          .split("\n")
-          .map((s) => s.trim())
-          .filter(Boolean),
-      },
-    });
-    router.push(`/app/agents/${id}`);
+  const splitLines = (text: string) =>
+    text
+      .split("\n")
+      .map((x) => x.trim())
+      .filter(Boolean);
+
+  const agentFormValid = Boolean(name.trim() && role.trim() && purpose.trim() && job.trim() && departmentId);
+  const tokenLimitNum = Number(tokenLimit);
+  const tokenLimitValid = Number.isInteger(tokenLimitNum) && tokenLimitNum >= 50_000;
+
+  const handleHireAgent = async () => {
+    if (!agentFormValid || !tokenLimitValid) {
+      pushToast({
+        title: "Missing details",
+        description: "Name, role, department, purpose, job and a daily token limit of at least 50,000 are required.",
+        variant: "warning",
+      });
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const id = await createAgent({
+        name: name.trim(),
+        role: role.trim(),
+        departmentId,
+        model,
+        credentialSource,
+        level,
+        tokenLimit: tokenLimitNum,
+        tools,
+        brief: {
+          purpose: purpose.trim(),
+          job: job.trim(),
+          kpis: splitLines(kpisText),
+          boundaries: splitLines(boundariesText),
+        },
+      });
+      if (!id) return;
+      if (selectedSkillIds.length > 0) {
+        const results = await Promise.all(
+          selectedSkillIds.map((skillId) =>
+            fetch(`/api/agents/${id}/skills`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ skillId, enabled: true }),
+            })
+              .then((r) => r.ok)
+              .catch(() => false)
+          )
+        );
+        const failed = results.filter((ok) => !ok).length;
+        if (failed > 0) {
+          pushToast({
+            title: "Some skills were not assigned",
+            description: `${failed} of ${selectedSkillIds.length} skill assignments failed. Assign them from the agent profile.`,
+            variant: "warning",
+          });
+        }
+        void refreshWorkspaceLive();
+      }
+      router.push(`/app/agents/${id}`);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleCreateDept = (e: React.FormEvent) => {
+  const handleCreateDept = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!deptName.trim() || !deptPurpose.trim()) return;
-    const id = createDepartment({
-      name: deptName.trim(),
-      purpose: deptPurpose.trim(),
-      monthlyBudgetUsd: Number(deptBudget) || 300,
-      tokenLimit: Number(deptTokenCap) || 900_000,
-    });
-    router.push(`/app/departments/${id}`);
+    const budget = Number(deptBudget);
+    const cap = Number(deptTokenCap);
+    if (!(budget >= 50) || !(cap >= 100_000)) {
+      pushToast({
+        title: "Invalid limits",
+        description: "Monthly budget must be at least $50 and the daily token limit at least 100,000.",
+        variant: "warning",
+      });
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const id = await createDepartment({
+        name: deptName.trim(),
+        purpose: deptPurpose.trim(),
+        monthlyBudgetUsd: budget,
+        tokenLimit: Math.round(cap),
+      });
+      if (id) router.push(`/app/departments/${id}`);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -183,8 +244,8 @@ export default function CreateWizardPage() {
                 </div>
               </div>
               <div className="flex justify-end">
-                <Button type="submit">
-                  Create Department Room <ArrowRight className="h-4 w-4" />
+                <Button type="submit" disabled={submitting}>
+                  {submitting ? "Creating..." : "Create Department Room"} <ArrowRight className="h-4 w-4" />
                 </Button>
               </div>
             </form>
@@ -210,6 +271,15 @@ export default function CreateWizardPage() {
           </CardHeader>
 
           <CardContent className="pt-5 space-y-5">
+            {departments.length === 0 && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs">
+                No departments exist yet. Agents must belong to a department —{" "}
+                <button type="button" className="font-semibold text-primary hover:underline" onClick={() => setMode("department")}>
+                  create a department first
+                </button>
+                {" "}or browse <Link href="/app/departments" className="font-semibold text-primary hover:underline">Departments</Link>.
+              </div>
+            )}
             {step === 1 && (
               <div className="space-y-4">
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -219,7 +289,7 @@ export default function CreateWizardPage() {
                     </label>
                     <Input
                       id="ag-name"
-                      placeholder="e.g. Kai Takahashi"
+                      placeholder="Agent display name"
                       value={name}
                       onChange={(e) => setName(e.target.value)}
                     />
@@ -312,7 +382,7 @@ export default function CreateWizardPage() {
                 </div>
 
                 <div className="flex justify-end">
-                  <Button onClick={() => setStep(2)}>
+                  <Button onClick={() => setStep(2)} disabled={!agentFormValid}>
                     Continue to Model & Tools <ArrowRight className="h-4 w-4" />
                   </Button>
                 </div>
@@ -332,11 +402,13 @@ export default function CreateWizardPage() {
                       onChange={(e) => setModel(e.target.value as ModelId)}
                       className="w-full"
                     >
-                      <option value="claude-sonnet-4">claude-sonnet-4 (Recommended default · Anthropic)</option>
-                      <option value="claude-opus-4">claude-opus-4 (Complex architecture / security · Anthropic)</option>
-                      <option value="gpt-4.1">gpt-4.1 (General purpose · OpenAI Codex)</option>
-                      <option value="gemini-2.5-pro">gemini-2.5-pro (Long-context repos · Google)</option>
-                      <option value="claude-haiku-3.5">claude-haiku-3.5 (Fast / FinOps · Anthropic)</option>
+                      <option value="claude-sonnet-4-6">claude-sonnet-4-6 (Anthropic)</option>
+                      <option value="claude-sonnet-4">claude-sonnet-4 (Anthropic)</option>
+                      <option value="claude-opus-4">claude-opus-4 (Anthropic)</option>
+                      <option value="claude-haiku-3.5">claude-haiku-3.5 (Anthropic)</option>
+                      <option value="gpt-5-codex">gpt-5-codex (OpenAI)</option>
+                      <option value="gpt-4.1">gpt-4.1 (OpenAI)</option>
+                      <option value="gemini-2.5-pro">gemini-2.5-pro (Google)</option>
                     </Select>
                   </div>
                   <div className="space-y-1.5">
@@ -472,9 +544,9 @@ export default function CreateWizardPage() {
                 <div className="rounded-xl border border-primary/25 bg-primary/[0.04] p-4 space-y-3 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <p className="text-base font-bold">{name || "Nova Agent"}</p>
+                      <p className="text-base font-bold">{name || "—"}</p>
                       <p className="text-muted-foreground">
-                        {role || "Software Engineer"} · {level} ·{" "}
+                        {role || "—"} · {level} ·{" "}
                         {departments.find((d) => d.id === departmentId)?.name}
                       </p>
                     </div>
@@ -502,11 +574,11 @@ export default function CreateWizardPage() {
 
                   <div>
                     <span className="font-semibold">Purpose: </span>
-                    <span className="text-muted-foreground">{purpose || "Accelerate engineering delivery cleanly."}</span>
+                    <span className="text-muted-foreground">{purpose || "—"}</span>
                   </div>
                   <div>
                     <span className="font-semibold">Job: </span>
-                    <span className="text-muted-foreground">{job || "Write tested, well-typed code and open clean PRs."}</span>
+                    <span className="text-muted-foreground">{job || "—"}</span>
                   </div>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div>
@@ -539,8 +611,12 @@ export default function CreateWizardPage() {
                   <Button variant="outline" onClick={() => setStep(2)}>
                     <ArrowLeft className="h-4 w-4" /> Back
                   </Button>
-                  <Button variant="success" onClick={handleHireAgent}>
-                    <CheckCircle2 className="h-4 w-4" /> Provision & Hire Agent
+                  <Button
+                    variant="success"
+                    onClick={() => void handleHireAgent()}
+                    disabled={submitting || !agentFormValid || !tokenLimitValid}
+                  >
+                    <CheckCircle2 className="h-4 w-4" /> {submitting ? "Provisioning..." : "Provision & Hire Agent"}
                   </Button>
                 </div>
               </div>

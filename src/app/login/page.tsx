@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Lock, ArrowRight, ShieldCheck } from "lucide-react";
@@ -17,6 +17,10 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("step") === "2fa") setStep("2fa");
+  }, []);
 
   const handleCredentials = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -62,7 +66,7 @@ export default function LoginPage() {
       setError(data.error ?? "Invalid 2FA code.");
       return;
     }
-    pushToast({ title: "Welcome back, Alex!", description: "2FA session verified.", variant: "success" });
+    pushToast({ title: "Welcome back!", description: "2FA session verified.", variant: "success" });
     router.push("/app/office");
   };
 
@@ -159,7 +163,6 @@ export default function LoginPage() {
                     }}
                     className="text-center font-mono text-lg tracking-[0.4em]"
                   />
-                  <p className="text-[11px] text-muted-foreground">Mock demo hint: enter any 6 digits (e.g. 123456).</p>
                   {error && <p className="text-xs text-rose-600">{error}</p>}
                 </div>
                 <Button type="submit" className="w-full">

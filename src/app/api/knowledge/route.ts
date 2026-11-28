@@ -4,6 +4,7 @@ import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
 import { computeTextEmbedding, retrieveRelevantKnowledge } from "@/lib/server/knowledge-rag";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const createDocSchema = z.object({
   title: z.string().min(1).max(200),
@@ -42,7 +43,12 @@ function mapToUiCategory(
 }
 
 export async function GET(request: Request) {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const url = new URL(request.url);
   const query = url.searchParams.get("q")?.trim();
 
@@ -60,8 +66,9 @@ export async function GET(request: Request) {
       category: mapToUiCategory(d.category),
       rawCategory: d.category,
       updatedAt: d.updatedAt.toISOString(),
-      sizeKb: Math.max(1, Math.round(d.content.length / 40)),
-      author: "Workspace Owner",
+      sizeKb: Number((Buffer.byteLength(d.content, "utf8") / 1024).toFixed(1)),
+      // knowledge_docs does not record an author; do not invent one.
+      author: d.category === "feedback_memory" ? "Approval feedback" : null,
       summary: d.content.slice(0, 120),
       content: d.content,
       tags: d.tagsJson,
@@ -103,7 +110,7 @@ export async function POST(request: Request) {
           title: created.title,
           category: mapToUiCategory(created.category),
           updatedAt: created.updatedAt.toISOString(),
-          sizeKb: Math.max(1, Math.round(created.content.length / 40)),
+          sizeKb: Number((Buffer.byteLength(created.content, "utf8") / 1024).toFixed(1)),
           author: session.name,
           summary: parsed.data.summary?.trim() || created.content.slice(0, 120),
           content: created.content,
@@ -112,6 +119,6 @@ export async function POST(request: Request) {
       { status: 201 }
     );
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

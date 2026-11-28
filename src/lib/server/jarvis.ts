@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { executeModelCall } from "./ai-gateway";
+import { executeModelCall, isAIGatewayError } from "./ai-gateway";
 import { withWorkspaceScope } from "./tenant-db";
 
 export interface JarvisExecutedAction {
@@ -243,12 +243,12 @@ export async function askJarvisForWorkspace(
     `Departments (${depts.length}): ${depts.map((d) => `${d.name}${d.paused ? " [PAUSED]" : ""}`).join(", ")}`,
     `Agents (${ags.length}): ${workingCount} working, ${stuckAgents.length} stuck (${stuckAgents.map((a) => a.name).join(", ") || "none"}), ${stoppedCount} stopped.`,
     `Approvals: ${pendingApprovals.length} pending (${redApprovals.length} Red 2FA). Top: ${pendingApprovals[0]?.title ?? "None"}`,
-    `Human Questions: ${openQuestions.length} waiting.`,
+    `Agent scores (vs brief): ${ags.map((a) => `${a.name} (${a.role}) ${a.score}/100 [${a.status}]`).join("; ") || "none"}`,
+    `Human Questions: ${openQuestions.length} waiting.${openQuestions[0] ? ` Latest: "${openQuestions[0].question}"` : ""}`,
     `Recent Sandbox Runs: ${runs.length} (latest: ${runs[0]?.status ?? "none"}).`,
-    `Usage Logs: API Key spend $${apiSpendUsd.toFixed(2)} (${apiTokens.toLocaleString()} tok) | CLI Subscription allowance ${cliTokens.toLocaleString()} tok ($0 direct API cost).`,
+    `Usage Logs: API Key spend $${apiSpendUsd.toFixed(2)} (${apiTokens.toLocaleString()} tok) against a $${ws?.monthlyBudgetUsd ?? 0}/mo budget | CLI Subscription allowance ${cliTokens.toLocaleString()} tok ($0 direct API cost).`,
   ].join("\n");
 
-  let fallbackReply = `Executive status for ${ws?.name ?? "your studio"}: ${workingCount} of ${ags.length} agents are actively shipping across ${depts.length} departments. You have ${pendingApprovals.length} pending approvals (${redApprovals.length} Red 2FA) and ${openQuestions.length} open human questions. Direct API burn is $${apiSpendUsd.toFixed(2)}, while CLI sessions processed ${cliTokens.toLocaleString()} tokens at zero surcharge.`;
 
   if (q.includes("briefing") || q.includes("status") || q.includes("report") || q.includes("hello") || q.includes("hey jarvis")) {
     executedActions.push({
@@ -257,7 +257,6 @@ export async function askJarvisForWorkspace(
       status: "info",
       detail: `${workingCount}/${ags.length} active · ${pendingApprovals.length} approvals · $${apiSpendUsd.toFixed(2)} spend`,
     });
-    fallbackReply = `Good day. Here is your live executive briefing for ${ws?.name ?? "your studio"}:\n• Fleet: ${workingCount}/${ags.length} agents working across ${depts.length} departments${stuckAgents.length > 0 ? ` (${stuckAgents.length} stuck: ${stuckAgents.map((a) => a.name).join(", ")})` : " (0 stuck)"}.\n• Governance: ${pendingApprovals.length} approvals queued (${redApprovals.length} Red requiring 2FA) and ${openQuestions.length} human decisions pending.\n• Spend: $${apiSpendUsd.toFixed(2)} direct BYOK API burn against your $${ws?.monthlyBudgetUsd ?? 1200}/mo budget, plus ${cliTokens.toLocaleString()} CLI subscription tokens.\nRecommended next step: ${stuckAgents.length > 0 ? `Pause or inspect ${stuckAgents[0].name} to stop retry burn.` : redApprovals.length > 0 ? `Clear the ${redApprovals.length} Red 2FA approvals.` : "All systems nominal—ready to dispatch new tasks."}`;
     actionLink = { label: "Open Live Office", href: "/app/office" };
     suggestedFollowups = [
       stuckAgents.length > 0 ? "Pause all stuck agents" : "Create task: Ship telemetry dashboard",
@@ -271,10 +270,6 @@ export async function askJarvisForWorkspace(
       status: stuckAgents.length > 0 ? "blocked" : "success",
       detail: `${stuckAgents.length} stuck, ${workingCount} working, ${stoppedCount} stopped`,
     });
-    fallbackReply =
-      stuckAgents.length > 0
-        ? `${stuckAgents.length} agent(s) are currently stuck: ${stuckAgents.map((a) => `${a.name} (${a.role})`).join(", ")}. I recommend pausing them to stop retry token burn or running an HR training proposal.`
-        : `All ${workingCount} active agents are healthy with zero stuck workers across ${depts.length} departments.`;
     actionLink = { label: "Inspect Agents", href: "/app/agents" };
     suggestedFollowups = [
       stuckAgents.length > 0 ? "Pause all stuck agents" : "Who needs training?",
@@ -288,7 +283,6 @@ export async function askJarvisForWorkspace(
       status: "info",
       detail: `$${apiSpendUsd.toFixed(2)} API · ${cliTokens.toLocaleString()} CLI tok`,
     });
-    fallbackReply = `Direct BYOK API spend is $${apiSpendUsd.toFixed(2)} against your $${ws?.monthlyBudgetUsd ?? 1200}/mo cap (${apiTokens.toLocaleString()} tokens). CLI Subscription sessions processed ${cliTokens.toLocaleString()} tokens at $0 direct API charge.`;
     actionLink = { label: "View Usage & Costs", href: "/app/usage" };
     suggestedFollowups = ["Who needs training?", "Pause all stuck agents", "Summarize pending approvals"];
   } else if (q.includes("approval") || q.includes("red") || q.includes("pending")) {
@@ -298,84 +292,101 @@ export async function askJarvisForWorkspace(
       status: redApprovals.length > 0 ? "blocked" : "info",
       detail: `${redApprovals.length} Red 2FA required`,
     });
-    fallbackReply = `You have ${pendingApprovals.length} pending approvals (${redApprovals.length} Red items requiring 6-digit TOTP 2FA). Top priority: ${pendingApprovals[0]?.title ?? "None pending"}.`;
     actionLink = { label: "Review Approvals", href: "/app/approvals" };
     suggestedFollowups = ["Any open human questions?", "Give me a full executive briefing", "How is our token budget?"];
   } else if (q.includes("question")) {
-    fallbackReply =
-      openQuestions.length > 0
-        ? `There are ${openQuestions.length} agent question(s) waiting for your decision. Latest: "${openQuestions[0].question}".`
-        : "No pending agent questions right now.";
     actionLink = { label: "Open Human Questions", href: "/app/questions" };
   } else if (q.includes("train") || q.includes("hr") || q.includes("score")) {
-    const lowScorers = [...ags].sort((a, b) => a.score - b.score).slice(0, 3);
+    const lowScorers = ags.filter((a) => a.score !== null).sort((a, b) => (a.score ?? 0) - (b.score ?? 0)).slice(0, 3);
     executedActions.push({
       tool: "hr.evaluate_fleet",
       label: "Evaluated Agent Scores",
       status: "info",
       detail: lowScorers.map((a) => `${a.name}: ${a.score}`).join(" · "),
     });
-    fallbackReply =
-      lowScorers.length > 0
-        ? `Lowest-scoring agents for HR coaching: ${lowScorers.map((a) => `${a.name} (${a.role}, score ${a.score}/100)`).join(", ")}. I recommend opening HR & Training to run Golden Task benchmarks.`
-        : "All agents are performing above baseline.";
     actionLink = { label: "Open HR & Training", href: "/app/hr" };
   }
 
   let fullReply: string;
-  let telemetry = {
-    provider: "jarvis-kernel",
-    model: "jarvis-ceo-v2",
+  // Tool-only replies (no model call) report zero model usage — no synthetic telemetry.
+  let telemetry: JarvisReplyResult["telemetry"] = {
+    provider: "none",
+    model: "none",
     authMethod: "workspace_tool",
-    inputTokens: Math.ceil(message.length / 4),
-    outputTokens: 64,
+    inputTokens: 0,
+    outputTokens: 0,
     costUsd: 0,
-    runtimeMs: 42,
+    runtimeMs: 0,
     liveSdkUsed: false,
   };
 
   if (actionOverrideReply) {
     fullReply = actionOverrideReply;
   } else {
-    // Auto-route Jarvis to whichever LLM provider is ACTUALLY connected in this workspace!
+    // Route Jarvis to whichever LLM provider is ACTUALLY connected in this workspace.
     const activeProv = provs.find(
       (p) =>
         p.cliSessionStatus !== "disconnected" &&
+        Boolean(p.encryptedSecret) &&
         (p.provider === "anthropic" || p.provider === "openai" || p.provider === "google")
     );
-    const chosenModel =
-      activeProv?.provider === "google"
-        ? "gemini-2.5-flash"
-        : activeProv?.provider === "openai"
-        ? "gpt-4.1"
-        : "claude-sonnet-4-6";
 
-    const gatewayResult = await executeModelCall({
-      workspaceId,
-      agentId: ags[0]?.id ?? "jarvis-ceo",
-      departmentId: depts[0]?.id ?? "dept-exec",
-      actor,
-      model: chosenModel,
-      systemPrompt: `You are J.A.R.V.I.S., the executive AI CEO agent for ${ws?.name ?? "the software house"}. Speak with crisp, calm, executive precision (like Iron Man's Jarvis, concise and actionable). Ground every number strictly in these live database metrics:\n${liveContext}`,
-      userMessage: message,
-      preferredAuth: "auto",
-      fallbackResponse: fallbackReply,
-    });
-    fullReply = gatewayResult.text || fallbackReply;
-    telemetry = {
-      provider: gatewayResult.provider,
-      model: gatewayResult.model,
-      authMethod: gatewayResult.authMethod,
-      inputTokens: gatewayResult.inputTokens,
-      outputTokens: gatewayResult.outputTokens,
-      costUsd: gatewayResult.costUsd,
-      runtimeMs: gatewayResult.runtimeMs,
-      liveSdkUsed: gatewayResult.liveSdkUsed,
-    };
+    if (!activeProv) {
+      fullReply =
+        "I can't answer that right now: no AI provider (Anthropic, OpenAI or Google) is connected for this workspace. Connect an API key or CLI session in Settings → Providers. Direct commands (pause/resume agents, create task, emergency pause) still work without a provider.";
+      executedActions.push({
+        tool: "ai_gateway.route",
+        label: "No AI provider connected",
+        status: "blocked",
+        detail: "NO_PROVIDER_CONNECTED",
+      });
+      actionLink = { label: "Connect a provider", href: "/app/settings" };
+    } else {
+      const chosenModel =
+        activeProv.provider === "google"
+          ? "gemini-2.5-flash"
+          : activeProv.provider === "openai"
+          ? "gpt-4.1"
+          : "claude-sonnet-4-6";
+      try {
+        const gatewayResult = await executeModelCall({
+          workspaceId,
+          agentId: ags[0]?.id ?? "jarvis-ceo",
+          departmentId: depts[0]?.id ?? "dept-exec",
+          actor,
+          model: chosenModel,
+          systemPrompt: `You are J.A.R.V.I.S., the executive AI CEO agent for ${ws?.name ?? "the software house"}. Speak with crisp, calm, executive precision (concise and actionable). Ground every number strictly in these live database metrics and never invent figures that are not listed:\n${liveContext}`,
+          userMessage: message,
+          preferredAuth: "auto",
+          maxTokens: 800,
+        });
+        fullReply = gatewayResult.text;
+        telemetry = {
+          provider: gatewayResult.provider,
+          model: gatewayResult.model,
+          authMethod: gatewayResult.authMethod,
+          inputTokens: gatewayResult.inputTokens,
+          outputTokens: gatewayResult.outputTokens,
+          costUsd: gatewayResult.costUsd,
+          runtimeMs: gatewayResult.runtimeMs,
+          liveSdkUsed: gatewayResult.liveSdkUsed,
+        };
+      } catch (err) {
+        const msg = (err as Error).message;
+        fullReply = `I couldn't get a response from the ${activeProv.provider} model: ${msg}`;
+        executedActions.push({
+          tool: "ai_gateway.call",
+          label: "Model call failed",
+          status: "blocked",
+          detail: isAIGatewayError(err) ? err.code : "ERROR",
+        });
+        telemetry = { ...telemetry, provider: activeProv.provider, model: chosenModel };
+      }
+    }
   }
 
   const spokenReply = fullReply
-    .replace(/[`*_#>-•]/g, " ")
+    .replace(/[`*_#>•-]/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 220);

@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSuperAdmin } from "@/lib/server/auth";
@@ -78,7 +78,7 @@ export async function GET() {
         id: r.id,
         workspaceId: r.workspaceId,
         workspaceName: wsMap.get(r.workspaceId) ?? r.workspaceId,
-        ownerEmail: ownerByWs.get(r.workspaceId)?.email ?? "owner@workspace",
+        ownerEmail: ownerByWs.get(r.workspaceId)?.email ?? null,
         requestedPlan: r.requestedPlan,
         billingCycle: r.billingCycle,
         amountUsd: r.amountUsd,
@@ -138,6 +138,9 @@ export async function PATCH(request: Request) {
         .limit(1);
       const pr = reqRows[0];
       if (!pr) return NextResponse.json({ error: "Payment request not found" }, { status: 404 });
+      if (pr.status !== "pending") {
+        return NextResponse.json({ error: `Payment request is already ${pr.status}.` }, { status: 409 });
+      }
 
       if (parsed.data.action === "reject_payment") {
         await db
@@ -148,7 +151,7 @@ export async function PATCH(request: Request) {
             reviewedBy: admin.email,
             reviewedAt: new Date(),
           })
-          .where(eq(paymentRequests.id, pr.id));
+          .where(and(eq(paymentRequests.id, pr.id), eq(paymentRequests.status, "pending")));
         await logPlatformAudit(admin, "ADMIN_PAYMENT_REJECTED", "payment_request", pr.id, {
           workspaceId: pr.workspaceId,
           reason: parsed.data.rejectionReason,
@@ -159,8 +162,32 @@ export async function PATCH(request: Request) {
       // APPROVE PAYMENT: upgrade workspace plan, extend expiry, create paid invoice, email owner
       const planRows = await db.select().from(platformPlans).where(eq(platformPlans.id, pr.requestedPlan)).limit(1);
       const planCfg = planRows[0];
+      if (!planCfg) {
+        return NextResponse.json({ error: `Plan ${pr.requestedPlan} is not configured in platform_plans.` }, { status: 409 });
+      }
+      const [currentWs] = await db.select().from(workspaces).where(eq(workspaces.id, pr.workspaceId)).limit(1);
+      if (!currentWs) return NextResponse.json({ error: "Workspace for this payment no longer exists." }, { status: 404 });
       const daysToAdd = pr.billingCycle === "yearly" ? 365 : 30;
-      const expiresAt = new Date(Date.now() + daysToAdd * 86_400_000);
+      // Renewals of the same plan extend from the current expiry instead of discarding remaining paid time.
+      const baseMs =
+        currentWs.plan === pr.requestedPlan && currentWs.planExpiresAt && currentWs.planExpiresAt.getTime() > Date.now()
+          ? currentWs.planExpiresAt.getTime()
+          : Date.now();
+      const expiresAt = new Date(baseMs + daysToAdd * 86_400_000);
+
+      // Claim the request atomically (pending -> approved) so concurrent approvals cannot double-apply.
+      const [claim] = await db
+        .update(paymentRequests)
+        .set({
+          status: "approved",
+          rejectionReason: null,
+          reviewedBy: admin.email,
+          reviewedAt: new Date(),
+        })
+        .where(and(eq(paymentRequests.id, pr.id), eq(paymentRequests.status, "pending")));
+      if (!claim || claim.affectedRows !== 1) {
+        return NextResponse.json({ error: "Payment request was already reviewed." }, { status: 409 });
+      }
 
       await db
         .update(workspaces)
@@ -169,25 +196,12 @@ export async function PATCH(request: Request) {
           subscriptionStatus: "active",
           billingCycle: pr.billingCycle,
           planExpiresAt: expiresAt,
-          ...(planCfg
-            ? {
-                storageQuotaGb: planCfg.storageQuotaGb,
-                maxAgents: planCfg.maxAgents,
-                monthlySandboxCap: planCfg.monthlySandboxCap,
-              }
-            : {}),
+          storageQuotaGb: planCfg.storageQuotaGb,
+          maxAgents: planCfg.maxAgents,
+          monthlySandboxCap: planCfg.monthlySandboxCap,
         })
         .where(eq(workspaces.id, pr.workspaceId));
 
-      await db
-        .update(paymentRequests)
-        .set({
-          status: "approved",
-          rejectionReason: null,
-          reviewedBy: admin.email,
-          reviewedAt: new Date(),
-        })
-        .where(eq(paymentRequests.id, pr.id));
 
       const invoiceId = `INV-${crypto.randomBytes(4).toString("hex").toUpperCase()}`;
       const periodLabel = `${pr.requestedPlan} (${pr.billingCycle}) — ${new Date().toISOString().slice(0, 10)}`;
@@ -196,29 +210,31 @@ export async function PATCH(request: Request) {
         workspaceId: pr.workspaceId,
         periodLabel,
         amountUsd: pr.amountUsd,
-        storageGb: planCfg?.storageQuotaGb ?? 50,
+        storageGb: planCfg.storageQuotaGb,
         apiTokensTotal: 0,
         status: "paid",
       });
 
-      // Email confirmation to workspace owner
-      const [wsRows, ownerMembers] = await Promise.all([
-        db.select().from(workspaces).where(eq(workspaces.id, pr.workspaceId)).limit(1),
-        db.select().from(workspaceMembers).where(eq(workspaceMembers.workspaceId, pr.workspaceId)).limit(1),
-      ]);
+      // Email confirmation to the workspace Owner (delivery result is recorded, never assumed)
+      let emailResult: { delivered: boolean; error?: string } = { delivered: false, error: "No workspace Owner found." };
+      const ownerMembers = await db
+        .select()
+        .from(workspaceMembers)
+        .where(and(eq(workspaceMembers.workspaceId, pr.workspaceId), eq(workspaceMembers.role, "Owner")))
+        .limit(1);
       if (ownerMembers[0]) {
         const ownerUser = await db.select().from(users).where(eq(users.id, ownerMembers[0].userId)).limit(1);
         if (ownerUser[0]) {
-          await sendSubscriptionApprovedEmail({
+          emailResult = await sendSubscriptionApprovedEmail({
             to: ownerUser[0].email,
             name: ownerUser[0].name,
-            workspaceName: wsRows[0]?.name ?? "Workspace",
+            workspaceName: currentWs.name,
             plan: pr.requestedPlan,
             billingCycle: pr.billingCycle,
             amountUsd: pr.amountUsd,
             expiresAt,
             invoiceId,
-          }).catch(() => {});
+          }).catch((err: Error) => ({ delivered: false, error: err.message }));
         }
       }
 
@@ -229,9 +245,18 @@ export async function PATCH(request: Request) {
         amountUsd: pr.amountUsd,
         invoiceId,
         expiresAt: expiresAt.toISOString(),
+        emailDelivered: emailResult.delivered,
+        emailError: emailResult.error ?? null,
       });
 
-      return NextResponse.json({ ok: true, status: "approved", invoiceId, expiresAt: expiresAt.toISOString() });
+      return NextResponse.json({
+        ok: true,
+        status: "approved",
+        invoiceId,
+        expiresAt: expiresAt.toISOString(),
+        emailDelivered: emailResult.delivered,
+        emailError: emailResult.error ?? null,
+      });
     }
 
     // 3. Default: Update Platform Plan Tier

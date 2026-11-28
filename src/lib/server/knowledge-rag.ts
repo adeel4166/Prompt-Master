@@ -4,8 +4,9 @@ import { withWorkspaceScope } from "./tenant-db";
 const VECTOR_DIM = 64;
 
 /**
- * Lightweight deterministic feature-hashing embedding (64-dim unit vector)
- * so Knowledge Base RAG works 100% locally in MySQL 8+ without requiring external vector DBs.
+ * Deterministic lexical feature-hashing vector (64-dim, signed token hashing, L2-normalised).
+ * This is NOT a semantic/neural embedding: it only captures shared vocabulary, which is why retrieval
+ * blends it with keyword overlap. It needs no external model or vector DB.
  */
 export function computeTextEmbedding(text: string): number[] {
   const vec = new Array<number>(VECTOR_DIM).fill(0);
@@ -87,7 +88,12 @@ export async function retrieveRelevantKnowledge(
     };
   });
 
-  return scored.sort((a, b) => b.score - a.score).slice(0, topK);
+  // Only return documents with real lexical overlap; never pad results with unrelated docs.
+  const MIN_RELEVANCE = 0.05;
+  return scored
+    .filter((d) => d.score - (d.category === "feedback_memory" ? 0.12 : 0) >= MIN_RELEVANCE)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, topK);
 }
 
 /**

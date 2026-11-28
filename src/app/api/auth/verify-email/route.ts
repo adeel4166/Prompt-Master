@@ -6,6 +6,8 @@ import { issueSessionCookie, requireSession } from "@/lib/server/auth";
 import { getMysqlDb } from "@/lib/server/db";
 import { emailVerifications, users } from "@/lib/server/schema";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { clientIp, rateLimit, tooManyRequests } from "@/lib/server/rate-limit";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const verifySchema = z.object({
   email: z.string().email().optional(),
@@ -14,13 +16,17 @@ const verifySchema = z.object({
 
 export async function POST(request: Request) {
   try {
+    {
+      const wait = rateLimit(`auth/verify-email:${clientIp(request)}`, 10, 15 * 60_000);
+      if (wait) return tooManyRequests(wait);
+    }
     const body = await request.json();
     const parsed = verifySchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json({ error: "Please enter a valid 6-digit OTP code." }, { status: 400 });
     }
 
-    const session = await requireSession().catch(() => null);
+    const session = await requireSession({ allowUnverifiedEmail: true }).catch(() => null);
     const targetEmail = (parsed.data.email || session?.email || "").trim().toLowerCase();
     if (!targetEmail) {
       return NextResponse.json({ error: "Email address is required." }, { status: 400 });
@@ -98,6 +104,6 @@ export async function POST(request: Request) {
 
     return NextResponse.json({ ok: true, redirectTo: "/onboarding" });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

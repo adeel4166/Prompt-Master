@@ -3,6 +3,8 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { authenticateUser, issueSessionCookie } from "@/lib/server/auth";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
+import { clientIp, rateLimit, tooManyRequests } from "@/lib/server/rate-limit";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const loginSchema = z.object({
   email: z.string().email(),
@@ -11,13 +13,23 @@ const loginSchema = z.object({
 
 export async function POST(request: Request) {
   try {
+    {
+      const wait = rateLimit(`auth/login:${clientIp(request)}`, 10, 15 * 60_000);
+      if (wait) return tooManyRequests(wait);
+    }
     const body = await request.json();
     const parsed = loginSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json({ error: "Email and password are required." }, { status: 400 });
     }
 
-    const user = await authenticateUser(parsed.data.email, parsed.data.password);
+    const user = await authenticateUser(parsed.data.email, parsed.data.password).catch((e: Error) => {
+      if (e.message === "MAINTENANCE_MODE") return "maintenance" as const;
+      throw e;
+    });
+    if (user === "maintenance") {
+      return NextResponse.json({ error: "The platform is under maintenance. Please try again later." }, { status: 503 });
+    }
     if (!user) {
       return NextResponse.json({ error: "Invalid email or password." }, { status: 401 });
     }
@@ -56,6 +68,6 @@ export async function POST(request: Request) {
       },
     });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

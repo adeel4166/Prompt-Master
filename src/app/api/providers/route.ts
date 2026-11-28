@@ -1,22 +1,19 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSession } from "@/lib/server/auth";
-import {
-  computeCliBinaryHash,
-  encryptCliSessionMetadata,
-  encryptSecret,
-  maskApiKey,
-} from "@/lib/server/crypto";
+import { decryptSecret, encryptSecret, maskApiKey } from "@/lib/server/crypto";
+import { verifyProviderApiKey } from "@/lib/server/provider-verify";
 import { withWorkspaceScope } from "@/lib/server/tenant-db";
 import type { AIProviderConnection, AIProviderId } from "@/lib/types";
+import { errorResponse } from "@/lib/server/http-errors";
 
-const PROVIDER_META: Record<AIProviderId, { name: string; cliCommand: string; defaultPlan: string }> = {
-  anthropic: { name: "Anthropic Claude", cliCommand: "claude", defaultPlan: "Claude Max (Team)" },
-  openai: { name: "OpenAI Codex", cliCommand: "codex login --device-auth", defaultPlan: "ChatGPT Plus / Codex Pro" },
-  google: { name: "Google Gemini", cliCommand: "gemini", defaultPlan: "Google Cloud / Gemini Pro CLI" },
-  elevenlabs: { name: "ElevenLabs Voice", cliCommand: "", defaultPlan: "ElevenLabs BYOK TTS" },
-  deepgram: { name: "Deepgram Aura", cliCommand: "", defaultPlan: "Deepgram BYOK TTS" },
-  cartesia: { name: "Cartesia Sonic", cliCommand: "", defaultPlan: "Cartesia BYOK TTS" },
+const PROVIDER_META: Record<AIProviderId, { name: string; cliCommand: string }> = {
+  anthropic: { name: "Anthropic Claude", cliCommand: "claude" },
+  openai: { name: "OpenAI Codex", cliCommand: "codex login --device-auth" },
+  google: { name: "Google Gemini", cliCommand: "gemini" },
+  elevenlabs: { name: "ElevenLabs Voice", cliCommand: "" },
+  deepgram: { name: "Deepgram Aura", cliCommand: "" },
+  cartesia: { name: "Cartesia Sonic", cliCommand: "" },
 };
 
 const upsertProviderSchema = z.object({
@@ -27,30 +24,6 @@ const upsertProviderSchema = z.object({
   accountEmail: z.string().email().optional(),
   subscriptionPlan: z.string().max(120).optional(),
 });
-
-async function lightweightProviderPing(provider: AIProviderId, rawKey: string): Promise<"verified" | "format_ok"> {
-  if (rawKey.length < 24 || rawKey.includes("...") || rawKey.includes("••")) return "format_ok";
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2500);
-    let url = "https://api.openai.com/v1/models";
-    const headers: Record<string, string> = {};
-    if (provider === "anthropic") {
-      url = "https://api.anthropic.com/v1/models";
-      headers["x-api-key"] = rawKey;
-      headers["anthropic-version"] = "2023-06-01";
-    } else if (provider === "openai") {
-      headers["Authorization"] = `Bearer ${rawKey}`;
-    } else {
-      url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(rawKey)}`;
-    }
-    const res = await fetch(url, { method: "GET", headers, signal: controller.signal });
-    clearTimeout(timer);
-    return res.ok ? "verified" : "format_ok";
-  } catch {
-    return "format_ok";
-  }
-}
 
 function toPublicConnection(row: {
   id: string;
@@ -64,10 +37,8 @@ function toPublicConnection(row: {
   updatedAt: Date;
 }): AIProviderConnection {
   const meta = PROVIDER_META[row.provider];
-  const expiresStr =
-    row.authMethod === "cli_oauth"
-      ? row.expiresAt?.toISOString() ?? new Date(Date.now() + 90 * 86_400_000).toISOString()
-      : "Active Key (Permanent)";
+  // Only report an expiry that is actually known (from the CLI credential file); API keys do not expire.
+  const expiresStr = row.authMethod === "cli_oauth" ? row.expiresAt?.toISOString() ?? "" : "";
 
   return {
     id: row.id,
@@ -80,17 +51,22 @@ function toPublicConnection(row: {
     cliSessionStatus: row.cliSessionStatus,
     apiKeyMasked: row.maskedPreview ?? undefined,
     accountEmail: row.accountEmail ?? undefined,
-    subscriptionPlan: row.subscriptionPlan ?? meta.defaultPlan,
+    subscriptionPlan: row.subscriptionPlan ?? undefined,
     connectedAt: row.updatedAt.toISOString(),
     expiresAt: expiresStr,
-    sessionExpiresAt: expiresStr,
-    lastUsed: "Just now",
+    sessionExpiresAt: expiresStr || undefined,
+    lastUsed: "",
     lastValidatedAt: row.updatedAt.toISOString(),
   };
 }
 
 export async function GET() {
-  const session = await requireSession();
+  let session: Awaited<ReturnType<typeof requireSession>>;
+  try {
+    session = await requireSession();
+  } catch (e) {
+    return errorResponse(e);
+  }
   const tenant = withWorkspaceScope(session.workspaceId);
   const rows = await tenant.providers.list();
   return NextResponse.json({
@@ -107,50 +83,49 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Invalid provider credential payload", details: parsed.error.flatten() }, { status: 400 });
     }
 
-    const { provider, authMethod, rawApiKey, apiKeyMasked, accountEmail, subscriptionPlan } = parsed.data;
+    const { provider, authMethod, rawApiKey, apiKeyMasked, subscriptionPlan } = parsed.data;
     const tenant = withWorkspaceScope(session.workspaceId);
     const existing = await tenant.providers.getByProvider(provider);
     const meta = PROVIDER_META[provider];
 
-    let encryptedSecret = existing?.encryptedSecret ?? null;
-    let maskedPreview = existing?.maskedPreview ?? null;
-    let expiresAt: Date | null = existing?.expiresAt ?? null;
-    let pingStatus: "verified" | "format_ok" | "cli_session" = "cli_session";
-
-    if (authMethod === "api_key") {
-      const secretInput = rawApiKey?.trim() || apiKeyMasked?.trim();
-      if (secretInput) {
-        pingStatus = await lightweightProviderPing(provider, secretInput);
-        encryptedSecret = encryptSecret(secretInput, session.workspaceId);
-        maskedPreview = maskApiKey(secretInput, provider);
-      }
-      expiresAt = null;
-    } else {
-      const exp = new Date(Date.now() + 90 * 86_400_000);
-      expiresAt = exp;
-      const cliHash = computeCliBinaryHash(provider, meta.cliCommand);
-      encryptedSecret = encryptCliSessionMetadata(
-        {
-          session_id: `sbx-${session.workspaceId.slice(0, 8)}-${provider}-${Date.now().toString(36).slice(-4)}`,
-          account_email: accountEmail ?? existing?.accountEmail ?? session.email,
-          expires_at: exp.toISOString(),
-          cli_binary_hash: cliHash,
-          provider,
-          subscription_plan: subscriptionPlan ?? existing?.subscriptionPlan ?? meta.defaultPlan,
-        },
-        session.workspaceId
+    if (authMethod === "cli_oauth") {
+      // CLI sessions can only be linked through the real CLI verification flow.
+      return NextResponse.json(
+        { error: "CLI subscription sessions must be linked via /api/providers/cli-auth (action: verify)." },
+        { status: 400 }
       );
     }
 
+    // Legacy clients send the raw key in `apiKeyMasked`; verifyProviderApiKey rejects real masked previews.
+    let secretInput = rawApiKey?.trim() || apiKeyMasked?.trim() || "";
+    if (!secretInput && existing?.encryptedSecret && existing.authMethod === "api_key") {
+      try {
+        secretInput = decryptSecret(existing.encryptedSecret, session.workspaceId);
+      } catch {
+        return NextResponse.json({ error: "Stored API key could not be decrypted. Paste the key again." }, { status: 400 });
+      }
+    }
+    if (!secretInput) {
+      return NextResponse.json({ error: `An API key is required to connect ${meta.name}.` }, { status: 400 });
+    }
+
+    const verification = await verifyProviderApiKey(provider, secretInput);
+    if (!verification.ok) {
+      return NextResponse.json({ error: verification.error, pingStatus: "failed" }, { status: 400 });
+    }
+    const pingStatus = "verified" as const;
+    const encryptedSecret = encryptSecret(secretInput, session.workspaceId);
+    const maskedPreview = maskApiKey(secretInput, provider);
+
     const saved = await tenant.providers.upsert({
       provider,
-      authMethod,
+      authMethod: "api_key",
       encryptedSecret,
       maskedPreview,
-      accountEmail: accountEmail ?? existing?.accountEmail ?? session.email,
-      subscriptionPlan: subscriptionPlan ?? existing?.subscriptionPlan ?? meta.defaultPlan,
+      accountEmail: null,
+      subscriptionPlan: subscriptionPlan?.trim() || null,
       cliSessionStatus: "connected",
-      expiresAt,
+      expiresAt: null,
     });
 
     await tenant.auditLogs.insert({
@@ -160,7 +135,7 @@ export async function POST(request: Request) {
       metadata: {
         provider,
         authMethod,
-        maskedPreview: authMethod === "api_key" ? maskedPreview : undefined,
+        maskedPreview,
         pingStatus,
       },
     });
@@ -171,7 +146,7 @@ export async function POST(request: Request) {
       connection: toPublicConnection(saved),
     });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }
 
@@ -206,6 +181,6 @@ export async function DELETE(request: Request) {
 
     return NextResponse.json({ ok: true, provider, status: "disconnected" });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

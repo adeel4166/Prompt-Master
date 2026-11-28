@@ -38,17 +38,17 @@ const PROVIDER_GUIDES: Record<
       "Click 'Create API Key' and enable the Text-to-Speech scope.",
       "Copy the key and paste it below — encrypted with AES-256-GCM bound to your workspace.",
     ],
-    note: "Includes 10,000 free monthly credits; check ElevenLabs commercial terms for production use.",
+    note: "Billed on your ElevenLabs account; check ElevenLabs commercial terms for production use.",
   },
   deepgram: {
     name: "Deepgram Aura",
     url: "https://console.deepgram.com/",
     steps: [
-      "Sign up at console.deepgram.com ($200 free credit, no credit card required).",
+      "Sign up at console.deepgram.com.",
       "Navigate to Manage → API Keys → Create a New API Key.",
       "Copy the key and paste it below for ultra-low-latency Aura neural voices.",
     ],
-    note: "Fastest streaming neural TTS with generous $200 starter credit.",
+    note: "Low-latency streaming neural TTS, billed on your Deepgram account.",
   },
   cartesia: {
     name: "Cartesia Sonic",
@@ -80,6 +80,15 @@ const PERSONAS = [
 ];
 
 let activeJarvisAudio: HTMLAudioElement | null = null;
+let jarvisAudioListener: ((el: HTMLAudioElement) => void) | null = null;
+
+/**
+ * Registers a callback invoked with each Jarvis speech <audio> element right before playback,
+ * so the UI can attach a Web Audio AnalyserNode for a real output level meter.
+ */
+export function setJarvisAudioListener(cb: ((el: HTMLAudioElement) => void) | null): void {
+  jarvisAudioListener = cb;
+}
 
 export function stopJarvisSpeech(): void {
   if (activeJarvisAudio) {
@@ -113,6 +122,9 @@ export async function playJarvisSpeech(
     const url = URL.createObjectURL(blob);
     const audio = new Audio(url);
     activeJarvisAudio = audio;
+    try {
+      jarvisAudioListener?.(audio);
+    } catch {}
     const provider = res.headers.get("x-voice-provider") || "audio";
     return await new Promise((resolve) => {
       const cleanup = () => {
@@ -225,7 +237,7 @@ export function JarvisVoiceSettingsModal({
     );
     setTesting(false);
     if (res.note) setStatusMsg(`Fallback active: ${res.note}`);
-    else if (res.played) setStatusMsg(`Playing test sample via ${res.provider}.`);
+    else if (res.played) setStatusMsg(`Playing test phrase via ${res.provider}.`);
   };
 
   return (
@@ -314,7 +326,7 @@ export function JarvisVoiceSettingsModal({
               className="w-full"
             >
               <option value="elevenlabs">ElevenLabs (Turbo v2.5)</option>
-              <option value="deepgram">Deepgram Aura ($200 free credit)</option>
+              <option value="deepgram">Deepgram Aura</option>
               <option value="cartesia">Cartesia Sonic (Ultra-low latency)</option>
               <option value="openai">OpenAI TTS (Reuse Workspace Key)</option>
             </Select>

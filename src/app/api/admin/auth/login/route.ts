@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { authenticateSuperAdmin, issueAdminSessionCookie } from "@/lib/server/auth";
 import { logPlatformAudit } from "@/lib/server/super-admin";
+import { clientIp, rateLimit, tooManyRequests } from "@/lib/server/rate-limit";
+import { errorResponse } from "@/lib/server/http-errors";
 
 const adminLoginSchema = z.object({
   email: z.string().email(),
@@ -10,6 +12,10 @@ const adminLoginSchema = z.object({
 
 export async function POST(request: Request) {
   try {
+    {
+      const wait = rateLimit(`admin/auth/login:${clientIp(request)}`, 5, 15 * 60_000);
+      if (wait) return tooManyRequests(wait);
+    }
     const body = await request.json();
     const parsed = adminLoginSchema.safeParse(body);
     if (!parsed.success) {
@@ -29,6 +35,6 @@ export async function POST(request: Request) {
       admin: { id: admin.userId, name: admin.name, email: admin.email },
     });
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }

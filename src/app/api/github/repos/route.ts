@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireSession } from "@/lib/server/auth";
 import { listWorkspaceRepos } from "@/lib/server/github";
+import { errorResponse } from "@/lib/server/http-errors";
 
 export async function GET() {
   try {
@@ -8,6 +9,6 @@ export async function GET() {
     const result = await listWorkspaceRepos(session.workspaceId);
     return NextResponse.json(result);
   } catch (err) {
-    return NextResponse.json({ error: (err as Error).message }, { status: 500 });
+    return errorResponse(err);
   }
 }
