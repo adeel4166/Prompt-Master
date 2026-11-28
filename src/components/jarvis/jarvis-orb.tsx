@@ -29,7 +29,7 @@ const STATE_CONFIG: Record<
     ringColor: "border-cyan-400/40",
     glowColor: "shadow-[0_0_60px_rgba(34,211,238,0.28)]",
     coreGradient: "from-cyan-400 via-sky-500 to-blue-700",
-    badgeBg: "bg-cyan-500/15 text-cyan-300 border-cyan-400/30",
+    badgeBg: "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-400/30",
   },
   listening: {
     label: "LISTENING",
@@ -37,7 +37,7 @@ const STATE_CONFIG: Record<
     ringColor: "border-emerald-400/70",
     glowColor: "shadow-[0_0_85px_rgba(16,185,129,0.5)]",
     coreGradient: "from-emerald-300 via-teal-400 to-cyan-600",
-    badgeBg: "bg-emerald-500/20 text-emerald-300 border-emerald-400/40",
+    badgeBg: "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-400/40",
   },
   thinking: {
     label: "PROCESSING",
@@ -45,7 +45,7 @@ const STATE_CONFIG: Record<
     ringColor: "border-amber-400/70",
     glowColor: "shadow-[0_0_80px_rgba(251,191,36,0.45)]",
     coreGradient: "from-amber-300 via-orange-400 to-indigo-600",
-    badgeBg: "bg-amber-500/20 text-amber-300 border-amber-400/40",
+    badgeBg: "bg-amber-500/20 text-amber-700 dark:text-amber-300 border-amber-400/40",
   },
   speaking: {
     label: "SPEAKING",
@@ -53,7 +53,7 @@ const STATE_CONFIG: Record<
     ringColor: "border-sky-400/80",
     glowColor: "shadow-[0_0_95px_rgba(56,189,248,0.6)]",
     coreGradient: "from-sky-300 via-cyan-400 to-indigo-600",
-    badgeBg: "bg-sky-500/20 text-sky-200 border-sky-400/50",
+    badgeBg: "bg-sky-500/20 text-sky-800 dark:text-sky-200 border-sky-400/50",
   },
 };
 
@@ -113,10 +113,10 @@ export function JarvisOrb({ state, audioLevel = 0, onClick, micSupported }: Jarv
             strokeDasharray="14 8 4 8"
             className={
               state === "listening"
-                ? "text-emerald-400/80"
+                ? "text-emerald-600 dark:text-emerald-400/80"
                 : state === "thinking"
-                ? "text-amber-400/80"
-                : "text-cyan-400/70"
+                ? "text-amber-600 dark:text-amber-400/80"
+                : "text-cyan-600 dark:text-cyan-400/70"
             }
           />
           <circle
@@ -129,10 +129,10 @@ export function JarvisOrb({ state, audioLevel = 0, onClick, micSupported }: Jarv
             strokeDasharray="40 24"
             className={
               state === "listening"
-                ? "text-emerald-300/60"
+                ? "text-emerald-700 dark:text-emerald-300/60"
                 : state === "thinking"
-                ? "text-amber-300/60"
-                : "text-sky-400/50"
+                ? "text-amber-700 dark:text-amber-300/60"
+                : "text-sky-600 dark:text-sky-400/50"
             }
           />
         </svg>
@@ -142,19 +142,19 @@ export function JarvisOrb({ state, audioLevel = 0, onClick, micSupported }: Jarv
           className={`relative z-10 flex h-24 w-24 items-center justify-center rounded-full bg-gradient-to-br ${cfg.coreGradient} p-[2px] transition-transform duration-200 group-hover:scale-105`}
           style={{ transform: `scale(${dynamicScale})` }}
         >
-          <div className="flex h-full w-full flex-col items-center justify-center rounded-full bg-[#050b18]/85 backdrop-blur-md">
+          <div className="flex h-full w-full flex-col items-center justify-center rounded-full bg-white/85 dark:bg-[#050b18]/85 backdrop-blur-md">
             {state === "listening" ? (
-              <Mic className="h-7 w-7 text-emerald-300 animate-pulse" />
+              <Mic className="h-7 w-7 text-emerald-700 dark:text-emerald-300 animate-pulse" />
             ) : state === "speaking" ? (
-              <Volume2 className="h-7 w-7 text-sky-300 animate-pulse" />
+              <Volume2 className="h-7 w-7 text-sky-700 dark:text-sky-300 animate-pulse" />
             ) : state === "thinking" ? (
-              <Cpu className="h-7 w-7 text-amber-300 animate-spin" />
+              <Cpu className="h-7 w-7 text-amber-700 dark:text-amber-300 animate-spin" />
             ) : micSupported ? (
-              <Mic className="h-7 w-7 text-cyan-300 transition-transform group-hover:scale-110" />
+              <Mic className="h-7 w-7 text-cyan-700 dark:text-cyan-300 transition-transform group-hover:scale-110" />
             ) : (
-              <MicOff className="h-6 w-6 text-slate-400" />
+              <MicOff className="h-6 w-6 text-slate-500 dark:text-slate-400" />
             )}
-            <span className="mt-1 font-mono text-[9px] font-bold tracking-[0.2em] text-cyan-200/90">
+            <span className="mt-1 font-mono text-[9px] font-bold tracking-[0.2em] text-cyan-800 dark:text-cyan-200/90">
               J.A.R.V.I.S
             </span>
           </div>
@@ -207,7 +207,7 @@ export function JarvisOrb({ state, audioLevel = 0, onClick, micSupported }: Jarv
           />
           {cfg.label}
         </span>
-        <p className="text-[11px] text-slate-400">{cfg.sublabel}</p>
+        <p className="text-[11px] text-slate-500 dark:text-slate-400">{cfg.sublabel}</p>
       </div>
     </div>
   );

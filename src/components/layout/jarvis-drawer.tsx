@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Sparkles, Send, X, ArrowRight, Loader2 } from "lucide-react";
 import { useWorkspaceStore } from "@/lib/store";
@@ -22,7 +22,20 @@ export function JarvisDrawer() {
   const pending = useWorkspaceStore((s) => s.jarvisPending);
   const departmentCount = useWorkspaceStore((s) => s.departments.length);
   const hydrated = useWorkspaceStore((s) => s.hydratedFromServer);
+  const loadHistory = useWorkspaceStore((s) => s.loadJarvisHistory);
   const [draft, setDraft] = useState("");
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  // Load the saved conversation from the server whenever the drawer opens.
+  useEffect(() => {
+    if (open) void loadHistory();
+  }, [open, loadHistory]);
+
+  // Keep the drawer's own list at the newest message (never scrolls the page).
+  useEffect(() => {
+    const el = listRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages.length, pending, open]);
 
   const handleSend = (text: string) => {
     if (!text.trim() || pending) return;
@@ -77,7 +90,7 @@ export function JarvisDrawer() {
             </button>
           </div>
 
-          <div className="flex-1 space-y-3 overflow-y-auto p-4">
+          <div ref={listRef} className="flex-1 space-y-3 overflow-y-auto overscroll-contain p-4">
             {messages.length === 0 && !pending && (
               <div className="flex h-full flex-col items-center justify-center gap-2 text-center text-xs text-muted-foreground">
                 <Sparkles className="h-5 w-5 text-primary/70" />
@@ -97,7 +110,7 @@ export function JarvisDrawer() {
                       : "bg-muted text-foreground rounded-bl-sm"
                   )}
                 >
-                  {m.text}
+                  <span className="whitespace-pre-wrap" dir="auto">{m.text}</span>
                   {m.actionLink && (
                     <div className="mt-2">
                       <Link

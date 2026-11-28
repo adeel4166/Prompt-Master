@@ -39,14 +39,20 @@ export function isPlatformVoiceInstalled(): boolean {
   }
 }
 
-/** The neural voice service occasionally drops a request ("No audio was received"); retry once. */
+/** The neural voice service often drops a request ("No audio was received"); retry with backoff. */
 async function edgeTtsSynthesize(text: string, voice: string, speed: number): Promise<Buffer> {
-  try {
-    return await edgeTtsOnce(text, voice, speed);
-  } catch {
-    await new Promise((r) => setTimeout(r, 400));
-    return await edgeTtsOnce(text, voice, speed);
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const buf = await edgeTtsOnce(text, voice, speed);
+      if (buf.length > 0) return buf;
+      lastErr = new Error("empty audio");
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((r) => setTimeout(r, 350 + attempt * 450));
   }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
 async function edgeTtsOnce(text: string, voice: string, speed: number): Promise<Buffer> {

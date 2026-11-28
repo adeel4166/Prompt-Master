@@ -14,7 +14,16 @@ import {
 import { Badge, Button, Input, Progress, Select } from "@/components/ui/primitives";
 import { Dialog } from "@/components/ui/dialog";
 import type { JarvisVoiceMode, JarvisVoicePrefs, VoiceProviderId } from "@/lib/types";
-import { DEFAULT_URDU_VOICE, JARVIS_VOICES, LISTEN_LANGUAGES, cleanTextForSpeech, pickVoiceForText } from "@/lib/voice-catalog";
+import {
+  DEFAULT_URDU_VOICE,
+  JARVIS_VOICES,
+  LISTEN_LANGUAGES,
+  cleanTextForSpeech,
+  findVoice,
+  matchingUrduVoice,
+  pickVoiceForText,
+  voiceReadsUrduScript,
+} from "@/lib/voice-catalog";
 
 export interface VoiceEntitlementState {
   plan: "Free" | "Pro" | "Team";
@@ -235,6 +244,7 @@ export function JarvisVoiceSettingsModal({
   }, [entitlement, open]);
 
   const guide = PROVIDER_GUIDES[provider];
+  const mainReadsUrdu = voiceReadsUrduScript(findVoice(voiceId));
   const currentKeyState = entitlement?.byokKeys[provider];
   const charPct =
     entitlement && entitlement.charLimit > 0
@@ -273,14 +283,8 @@ export function JarvisVoiceSettingsModal({
     setTesting(true);
     setStatusMsg("");
     const testPrefs = { mode: mode === "off" ? ("browser" as const) : mode, provider, voiceId, speed, urduVoiceId, autoLanguage };
-    const mainIsUrdu = JARVIS_VOICES.find((v) => v.id === voiceId)?.lang.startsWith("ur") ?? false;
-    const res = await playJarvisSpeech(
-      mainIsUrdu ? "السلام علیکم، میں جاروس ہوں۔ کمپنی کے تمام نظام کام کر رہے ہیں۔" : "Hello. This is Jarvis, your AI CEO. All systems are online.",
-      testPrefs
-    );
-    if (autoLanguage && !mainIsUrdu && res.played) {
-      await playJarvisSpeech("السلام علیکم، میں جاروس ہوں۔", testPrefs);
-    }
+    const res = await playJarvisSpeech("Hello, I am Jarvis, your AI CEO. Aap ki company ke saare systems theek chal rahe hain.", testPrefs);
+    if (res.played) await playJarvisSpeech("السلام علیکم، میں جاروس ہوں۔", testPrefs);
     setTesting(false);
     if (res.note) setStatusMsg(res.note);
     else if (res.played) setStatusMsg(`Played test phrase via ${res.provider === "platform_edge_tts" ? "the neural voice" : res.provider === "browser_tts" ? "your device voice" : res.provider}.`);
@@ -463,8 +467,16 @@ export function JarvisVoiceSettingsModal({
           </div>
           {mode !== "off" && (
             <div className="space-y-1">
-              <label className="font-medium">Main voice</label>
-              <Select value={voiceId} onChange={(e) => setVoiceId(e.target.value)} className="w-full">
+              <label className="font-medium">Jarvis voice</label>
+              <Select
+                value={voiceId}
+                onChange={(e) => {
+                  setVoiceId(e.target.value);
+                  // Keep the Urdu fallback the same gender so the voice feels the same in every language.
+                  setUrduVoiceId(matchingUrduVoice(findVoice(e.target.value)));
+                }}
+                className="w-full"
+              >
                 {VOICE_GROUPS.map((g) => (
                   <optgroup key={g} label={g}>
                     {JARVIS_VOICES.filter((v) => v.language === g).map((v) => (
@@ -475,11 +487,16 @@ export function JarvisVoiceSettingsModal({
                   </optgroup>
                 ))}
               </Select>
+              <p className="text-[10px] text-muted-foreground">
+                {mainReadsUrdu
+                  ? "This one voice speaks English, Roman Urdu and Urdu, so Jarvis always sounds the same."
+                  : "English voices can't read Urdu script. For one voice in English and Urdu, pick an Urdu or Multilingual voice."}
+              </p>
             </div>
           )}
-          {mode !== "off" && (
+          {mode !== "off" && !mainReadsUrdu && (
             <div className="space-y-1">
-              <label className="font-medium">Urdu voice</label>
+              <label className="font-medium">Voice for Urdu script</label>
               <Select value={urduVoiceId} onChange={(e) => setUrduVoiceId(e.target.value)} className="w-full" disabled={!autoLanguage}>
                 {JARVIS_VOICES.filter((v) => v.lang.startsWith("ur")).map((v) => (
                   <option key={v.id} value={v.id}>
@@ -487,6 +504,7 @@ export function JarvisVoiceSettingsModal({
                   </option>
                 ))}
               </Select>
+              <p className="text-[10px] text-muted-foreground">Only used when a reply is written in Urdu script. Same gender as the main voice is used.</p>
             </div>
           )}
           {mode !== "off" && (
@@ -511,7 +529,7 @@ export function JarvisVoiceSettingsModal({
           <div className="space-y-1.5 rounded-xl border border-border bg-muted/20 p-3">
             <label className="flex items-center gap-2">
               <input type="checkbox" checked={autoLanguage} onChange={(e) => setAutoLanguage(e.target.checked)} />
-              <span>Switch voice automatically to the reply&apos;s language (Urdu, Hindi, Arabic…)</span>
+              <span>Use another voice only when the main voice can&apos;t read the reply&apos;s script (Urdu, Hindi, Arabic…)</span>
             </label>
             <label className="flex items-center gap-2">
               <input type="checkbox" checked={autoSpeak} onChange={(e) => setAutoSpeak(e.target.checked)} />

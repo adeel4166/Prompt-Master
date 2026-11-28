@@ -45,6 +45,8 @@ export const JARVIS_VOICES: JarvisVoiceOption[] = [
   { id: "zh-CN-YunxiNeural", label: "Yunxi (Chinese)", language: "Chinese", lang: "zh-CN", gender: "Male", openaiVoice: "onyx", elevenVoice: "pNInz6obpgDQGcFmaJgB", deepgramModel: "" },
   // Multilingual (speaks many languages, including mixed English/Roman Urdu text, with one voice)
   { id: "en-US-AndrewMultilingualNeural", label: "Andrew Multilingual (any language)", language: "Multilingual", lang: "en-US", gender: "Male", openaiVoice: "ash", elevenVoice: "pNInz6obpgDQGcFmaJgB", deepgramModel: "aura-orion-en" },
+  { id: "en-US-BrianMultilingualNeural", label: "Brian Multilingual (any language)", language: "Multilingual", lang: "en-US", gender: "Male", openaiVoice: "echo", elevenVoice: "pNInz6obpgDQGcFmaJgB", deepgramModel: "aura-arcas-en" },
+  { id: "en-US-EmmaMultilingualNeural", label: "Emma Multilingual (any language)", language: "Multilingual", lang: "en-US", gender: "Female", openaiVoice: "coral", elevenVoice: "EXAVITQu4vr4xnSDxMaL", deepgramModel: "aura-luna-en" },
   { id: "en-US-AvaMultilingualNeural", label: "Ava Multilingual (any language)", language: "Multilingual", lang: "en-US", gender: "Female", openaiVoice: "nova", elevenVoice: "EXAVITQu4vr4xnSDxMaL", deepgramModel: "aura-asteria-en" },
 ];
 
@@ -71,40 +73,57 @@ export function findVoice(id: string | undefined | null): JarvisVoiceOption | un
   return JARVIS_VOICES.find((v) => v.id === id);
 }
 
+/** Voices that can read every script the user is likely to use (Urdu script, Roman Urdu, English, ...). */
+export function isMultilingualVoice(v: JarvisVoiceOption | undefined): boolean {
+  return Boolean(v && v.language === "Multilingual");
+}
+
+/** True when the main voice can read Arabic-script Urdu itself (so no second voice is needed). */
+export function voiceReadsUrduScript(v: JarvisVoiceOption | undefined): boolean {
+  return Boolean(v && (isMultilingualVoice(v) || v.lang.startsWith("ur") || v.lang.startsWith("ar") || v.lang.startsWith("fa")));
+}
+
+/** The Urdu voice that matches a main voice's gender (used as the fallback for Urdu script). */
+export function matchingUrduVoice(main: JarvisVoiceOption | undefined): string {
+  return main?.gender === "Female" ? "ur-PK-UzmaNeural" : DEFAULT_URDU_VOICE;
+}
+
 /**
- * Picks the voice for a reply. With autoLanguage on, the reply's script decides:
- * Arabic script -> Urdu voice (or Arabic/Persian if that is the chosen voice's language),
- * Devanagari -> Hindi, Bengali script -> Bengali, CJK -> Chinese; Latin text uses the main voice.
+ * Picks the voice for a reply, keeping ONE voice whenever possible so Jarvis sounds the same in
+ * English, Roman Urdu and Urdu:
+ * - Urdu, Arabic, Persian and Multilingual main voices read Urdu script AND Latin text (English /
+ *   Roman Urdu) themselves, so they are used for everything in those scripts.
+ * - An English main voice cannot read Urdu script; only then (with autoLanguage on) the Urdu
+ *   fallback voice is used, by default the one with the same gender.
+ * - Devanagari, Bengali and Chinese replies use a same-gender voice for that language unless the
+ *   main voice is multilingual.
  */
 export function pickVoiceForText(
   text: string,
   prefs: { voiceId: string; urduVoiceId?: string; autoLanguage?: boolean }
 ): JarvisVoiceOption {
   const main = findVoice(prefs.voiceId) ?? JARVIS_VOICES[0];
-  if (prefs.autoLanguage === false) return main;
+  if (prefs.autoLanguage === false || isMultilingualVoice(main)) return main;
   const sample = text.slice(0, 400);
   const count = (re: RegExp) => (sample.match(re) ?? []).length;
   const letters = Math.max(1, count(/\p{L}/gu));
   const share = (re: RegExp) => count(re) / letters;
-  const male = main.gender === "Male";
   const byGender = (lang: string) =>
     JARVIS_VOICES.find((v) => v.lang === lang && v.gender === main.gender) ??
     JARVIS_VOICES.find((v) => v.lang === lang) ??
     main;
 
-  if (share(/[؀-ۿݐ-ݿﭐ-﷿ﹰ-﻿]/gu) > 0.3) {
-    if (main.lang.startsWith("ar") || main.lang.startsWith("fa") || main.lang.startsWith("ur")) return main;
-    // Urdu-specific letters (ٹ ڈ ڑ ں ے ھ ہ ی) mark Urdu; otherwise Urdu is still the best default here.
-    const urdu = findVoice(prefs.urduVoiceId) ?? findVoice(male ? DEFAULT_URDU_VOICE : "ur-PK-UzmaNeural");
-    return urdu ?? main;
+  if (share(/[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/gu) > 0.3) {
+    if (voiceReadsUrduScript(main)) return main;
+    const urdu = findVoice(prefs.urduVoiceId);
+    // Prefer the chosen fallback only when it matches the main voice's gender (same "feel").
+    if (urdu && urdu.gender === main.gender) return urdu;
+    return findVoice(matchingUrduVoice(main)) ?? urdu ?? main;
   }
-  if (share(/[ऀ-ॿ]/gu) > 0.3) return main.lang.startsWith("hi") ? main : byGender("hi-IN");
-  if (share(/[ঀ-৿]/gu) > 0.3) return byGender("bn-BD");
-  if (share(/[一-鿿]/gu) > 0.3) return byGender("zh-CN");
-  if (main.lang.startsWith("ur") || main.lang.startsWith("ar") || main.lang.startsWith("hi") || main.lang.startsWith("fa")) {
-    // Latin-script reply (English / Roman Urdu) while the main voice is non-Latin: use a multilingual voice.
-    return findVoice(male ? "en-US-AndrewMultilingualNeural" : "en-US-AvaMultilingualNeural") ?? main;
-  }
+  if (share(/[\u0900-\u097F]/gu) > 0.3) return main.lang.startsWith("hi") ? main : byGender("hi-IN");
+  if (share(/[\u0980-\u09FF]/gu) > 0.3) return byGender("bn-BD");
+  if (share(/[\u4E00-\u9FFF]/gu) > 0.3) return byGender("zh-CN");
+  // Latin script (English / Roman Urdu): every voice reads it, so keep the main voice.
   return main;
 }
 

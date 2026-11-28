@@ -1046,6 +1046,21 @@ export const jarvisMessages = mysqlTable(
   (t) => [index("jm_workspace_user_idx").on(t.workspaceId, t.userId, t.createdAt)]
 );
 
+export const jarvisMemories = mysqlTable(
+  "jarvis_memories",
+  {
+    id: varchar("id", { length: 36 }).primaryKey(),
+    workspaceId: varchar("workspace_id", { length: 36 })
+      .notNull()
+      .references(() => workspaces.id, { onDelete: "cascade" }),
+    userId: varchar("user_id", { length: 36 }).notNull(),
+    content: varchar("content", { length: 500 }).notNull(),
+    source: mysqlEnum("source", ["jarvis", "user"]).notNull().default("jarvis"),
+    createdAt: timestamp("created_at", { fsp: 3 }).defaultNow().notNull(),
+  },
+  (t) => [index("jmem_workspace_user_idx").on(t.workspaceId, t.userId, t.createdAt)]
+);
+
 export const jarvisAttachments = mysqlTable(
   "jarvis_attachments",
   {

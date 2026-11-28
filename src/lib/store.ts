@@ -128,6 +128,7 @@ interface WorkspaceStore {
   setTheme: (theme: "light" | "dark") => void;
   setSearchOpen: (open: boolean) => void;
   setJarvisOpen: (open: boolean) => void;
+  loadJarvisHistory: () => Promise<void>;
   sendJarvisMessage: (text: string) => Promise<void>;
   pushToast: (toast: Omit<ToastItem, "id">) => void;
   dismissToast: (id: string) => void;
@@ -863,6 +864,17 @@ export const useWorkspaceStore = create<WorkspaceStore>((set, get) => {
     setTheme: (theme) => set({ theme }),
     setSearchOpen: (searchOpen) => set({ searchOpen }),
     setJarvisOpen: (jarvisOpen) => set({ jarvisOpen }),
+    loadJarvisHistory: async () => {
+      // The conversation lives on the server (per user), so it survives reloads and re-logins.
+      const res = await apiRequest<{ messages: { id: string; sender: "user" | "jarvis"; text: string; timestamp: string; actionLink?: { label: string; href: string } }[] }>(
+        "/api/jarvis/history"
+      );
+      if (res.ok && res.data?.messages && !get().jarvisPending) {
+        set({
+          jarvisMessages: res.data.messages.map((m) => ({ id: m.id, sender: m.sender, text: m.text, timestamp: m.timestamp, actionLink: m.actionLink })),
+        });
+      }
+    },
 
     pushToast: (toast) => {
       const id = makeId("toast");

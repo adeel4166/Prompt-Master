@@ -21,7 +21,7 @@ import {
   runMeeting,
   startTask,
 } from "./jarvis-ceo";
-import { jarvisMessages, type JarvisAttachmentRefJson } from "./schema";
+import { jarvisMemories, jarvisMessages, type JarvisAttachmentRefJson } from "./schema";
 import { withWorkspaceScope } from "./tenant-db";
 
 export interface JarvisExecutedAction {
@@ -39,6 +39,8 @@ export interface JarvisReplyResult {
   suggestedFollowups: string[];
   attachments?: JarvisAttachmentRefJson[];
   messageId?: string;
+  /** Notes Jarvis saved to its long-term memory while answering. */
+  remembered?: string[];
   telemetry: {
     provider: string;
     model: string;
@@ -82,6 +84,63 @@ export async function clearJarvisConversation(workspaceId: string, userId: strin
   const d = getMysqlDb();
   if (!d) return;
   await d.delete(jarvisMessages).where(and(eq(jarvisMessages.workspaceId, workspaceId), eq(jarvisMessages.userId, userId)));
+}
+
+// ─────────────────────────── Long-term memory ───────────────────────────
+
+const MAX_MEMORIES = 80;
+
+export async function listJarvisMemories(workspaceId: string, userId: string) {
+  const d = getMysqlDb();
+  if (!d) return [];
+  const rows = await d
+    .select()
+    .from(jarvisMemories)
+    .where(and(eq(jarvisMemories.workspaceId, workspaceId), eq(jarvisMemories.userId, userId)))
+    .orderBy(desc(jarvisMemories.createdAt))
+    .limit(MAX_MEMORIES);
+  return rows.reverse().map((r) => ({ id: r.id, content: r.content, source: r.source, createdAt: r.createdAt.toISOString() }));
+}
+
+export async function addJarvisMemory(workspaceId: string, userId: string, content: string, source: "jarvis" | "user") {
+  const d = getMysqlDb();
+  const clean = content.replace(/\s+/g, " ").trim().slice(0, 500);
+  if (!d || clean.length < 3) return null;
+  const existing = await listJarvisMemories(workspaceId, userId);
+  const dup = existing.find((m) => m.content.toLowerCase() === clean.toLowerCase());
+  if (dup) return dup.id;
+  const id = crypto.randomUUID();
+  await d.insert(jarvisMemories).values({ id, workspaceId, userId, content: clean, source });
+  // Keep the newest MAX_MEMORIES facts.
+  if (existing.length >= MAX_MEMORIES) {
+    const drop = existing.slice(0, existing.length - MAX_MEMORIES + 1);
+    for (const m of drop) {
+      await d.delete(jarvisMemories).where(and(eq(jarvisMemories.id, m.id), eq(jarvisMemories.workspaceId, workspaceId)));
+    }
+  }
+  return id;
+}
+
+export async function deleteJarvisMemory(workspaceId: string, userId: string, memoryId: string | "all") {
+  const d = getMysqlDb();
+  if (!d) return;
+  const scope = and(eq(jarvisMemories.workspaceId, workspaceId), eq(jarvisMemories.userId, userId));
+  await d.delete(jarvisMemories).where(memoryId === "all" ? scope : and(scope, eq(jarvisMemories.id, memoryId)));
+}
+
+/** Pulls <memory>...</memory> notes out of a reply (Jarvis writes them to remember lasting facts). */
+function extractMemoryTags(text: string): { clean: string; notes: string[] } {
+  const notes: string[] = [];
+  const clean = text
+    .replace(/<memory>([\s\S]*?)<\/memory>/gi, (_m, note: string) => {
+      const n = note.trim();
+      if (n) notes.push(n);
+      return "";
+    })
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return { clean, notes: notes.slice(0, 5) };
 }
 
 async function saveTurn(row: Omit<typeof jarvisMessages.$inferInsert, "id">): Promise<string> {
@@ -167,6 +226,7 @@ const TOOL_SCHEMAS = {
   }),
   emergency_pause: z.object({}),
   resume_company: z.object({}),
+  forget_memory: z.object({ memoryId: zid }),
 } as const;
 type ToolName = keyof typeof TOOL_SCHEMAS;
 
@@ -187,7 +247,8 @@ set_agent_status {agentId, action: pause|resume}
 set_department_paused {departmentId, paused}
 create_department {name, purpose}
 hire_agent {name, role, departmentId, level?, model?, purpose, job, kpis?}
-emergency_pause {} - freeze every agent in the company. resume_company {} - lift it.`;
+emergency_pause {} - freeze every agent in the company. resume_company {} - lift it.
+forget_memory {memoryId} - delete one of your long-term memory notes (ids are listed under "Your long-term memory").`;
 
 const short = (s: string, n = 90) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
@@ -468,6 +529,11 @@ async function runTool(ctx: ToolCtx, name: ToolName, rawArgs: unknown): Promise<
       await tenant.auditLogs.insert({ actor, action: "jarvis.emergency_off", target: ctx.workspaceId, metadata: {} });
       return ok("Emergency Off engaged: all autonomous agent work is frozen.", "Emergency Off engaged", "", { label: "Open Security & Audit", href: "/app/audit" }, "blocked");
     }
+    case "forget_memory": {
+      if (!ctx.userId) return { ok: false, result: "Memory is only available in the signed-in web chat." };
+      await deleteJarvisMemory(ctx.workspaceId, ctx.userId, str("memoryId"));
+      return ok("Memory note deleted.", "Forgot a memory note");
+    }
     case "resume_company": {
       await tenant.workspace.update({ companyPaused: false });
       await tenant.auditLogs.insert({ actor, action: "jarvis.emergency_resume", target: ctx.workspaceId, metadata: {} });
@@ -558,7 +624,23 @@ async function buildLiveContext(workspaceId: string) {
   return { text, wsName: ws?.name ?? "the company", ags, depts };
 }
 
-function buildSystemPrompt(wsName: string, actor: string, live: string): string {
+function buildSystemPrompt(
+  wsName: string,
+  actor: string,
+  live: string,
+  memories: { id: string; content: string }[] | null
+): string {
+  const memoryBlock =
+    memories === null
+      ? []
+      : [
+          "",
+          "Long-term memory - you keep notes across conversations and logins:",
+          "- When the user tells you something worth remembering later (their name, role, preferences, goals, decisions, standing instructions, important company facts), add a short note at the END of your reply: <memory>User's name is Adeel; prefers Roman Urdu</memory>. One fact per tag, max 3 per reply. The tags are hidden from the user, so still answer normally.",
+          "- Don't save small talk, secrets, passwords or API keys. If the user asks you to forget something, use forget_memory.",
+          `Your long-term memory (${memories.length} notes):`,
+          memories.length ? memories.map((m) => `- [${m.id}] ${m.content}`).join("\n") : "- (nothing saved yet)",
+        ];
   return [
     `You are J.A.R.V.I.S., the AI CEO of the company "${wsName}" inside Prompt Master. ${actor} owns the company and you run it for them. The departments and AI agents below report to you: you oversee and audit them, assign work, hold meetings, issue directives and get agents to coordinate with each other.`,
     "",
@@ -574,6 +656,8 @@ function buildSystemPrompt(wsName: string, actor: string, live: string): string 
     "Ask for confirmation before emergency_pause, pausing a department, or hiring more than 2 agents at once, unless the user clearly ordered it. Report failures honestly.",
     "Approvals (merging PRs, deploys) are decided by the owner on the Approvals page; you cannot approve them.",
     `Available tools:${TOOL_DOCS}`,
+    "",
+    ...memoryBlock,
     "",
     "Live company data (read from the database just now):",
     live,
@@ -609,7 +693,7 @@ export async function askJarvisForWorkspace(
   // Conversation memory: persisted per user, or supplied by the caller.
   let history: JarvisHistoryTurn[] = opts.history ?? [];
   if (opts.userId) {
-    const rows = await loadJarvisConversation(workspaceId, opts.userId, 20);
+    const rows = await loadJarvisConversation(workspaceId, opts.userId, 30);
     history = rows.map((r) => ({
       role: r.role,
       content: r.attachmentsJson?.length ? `${r.content}\n[shared files: ${r.attachmentsJson.map((a) => a.name).join(", ")}]` : r.content,
@@ -639,7 +723,16 @@ export async function askJarvisForWorkspace(
     });
   }
 
-  const finish = async (reply: string): Promise<JarvisReplyResult> => {
+  const finish = async (rawReply: string): Promise<JarvisReplyResult> => {
+    const { clean, notes } = extractMemoryTags(rawReply);
+    const reply = clean || (notes.length ? "Noted." : rawReply);
+    const remembered: string[] = [];
+    if (opts.userId && notes.length) {
+      for (const n of notes) {
+        const id = await addJarvisMemory(workspaceId, opts.userId, n, "jarvis").catch(() => null);
+        if (id) remembered.push(n);
+      }
+    }
     let messageId: string | undefined;
     if (opts.userId) {
       messageId = await saveTurn({
@@ -658,6 +751,7 @@ export async function askJarvisForWorkspace(
       actionLink,
       executedActions,
       suggestedFollowups: [],
+      remembered,
       attachments: attachmentRefs,
       messageId,
       telemetry,
@@ -674,7 +768,8 @@ export async function askJarvisForWorkspace(
   }
 
   const live = await buildLiveContext(workspaceId);
-  const system = buildSystemPrompt(live.wsName, actor, live.text);
+  const memories = opts.userId ? await listJarvisMemories(workspaceId, opts.userId).catch(() => []) : null;
+  const system = buildSystemPrompt(live.wsName, actor, live.text, memories);
   const userMessage = attachmentText ? `${message}\n\nFiles shared with this message:\n${attachmentText}` : message;
   const agentIdForUsage = live.ags[0]?.id ?? "jarvis-ceo";
   const deptIdForUsage = live.depts[0]?.id ?? "dept-exec";
